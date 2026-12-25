@@ -11,13 +11,25 @@ use windows::core::w;
 
 pub const WM_TRAY_CALLBACK: u32 = WM_APP + 10;
 
+pub const CMD_OPEN_SPOTLIGHT: usize = 1000;
 pub const CMD_TOGGLE_TASKBAR: usize = 1001;
 pub const CMD_TOGGLE_AUTO_HIDE: usize = 1002;
+pub const CMD_TOGGLE_MENUBAR: usize = 1006;
+pub const CMD_TOGGLE_DESKTOP_ICONS: usize = 1007;
+pub const CMD_TOGGLE_WIDGET: usize = 1008;
 pub const CMD_RELOAD_CONFIG: usize = 1003;
 pub const CMD_OPEN_CONFIG_DIR: usize = 1004;
 pub const CMD_EXIT: usize = 1005;
 
 const TRAY_ICON_ID: u32 = 1;
+
+pub struct TrayMenuState {
+    pub native_taskbar_hidden: bool,
+    pub auto_hide: bool,
+    pub menubar_enabled: bool,
+    pub desktop_icons_hidden: bool,
+    pub widget_enabled: bool,
+}
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -39,7 +51,7 @@ impl TrayIcon {
             nid.hIcon = icon;
         }
 
-        let tip: Vec<u16> = "SilkDock — macOS 风格丝滑任务栏".encode_utf16().collect();
+        let tip: Vec<u16> = "SilkDock v0.2 — macOS 风格桌面套件".encode_utf16().collect();
         let copy_len = tip.len().min(nid.szTip.len().saturating_sub(1));
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
 
@@ -47,27 +59,42 @@ impl TrayIcon {
         Self { hwnd, added }
     }
 
-    pub fn show_context_menu(
-        &self,
-        native_taskbar_hidden: bool,
-        auto_hide: bool,
-    ) -> Option<usize> {
+    pub fn show_context_menu(&self, state: &TrayMenuState) -> Option<usize> {
         let menu = unsafe { CreatePopupMenu() }.ok()?;
-        let taskbar_flags = MF_STRING | if native_taskbar_hidden { MF_CHECKED } else { MF_UNCHECKED };
-        let autohide_flags = MF_STRING | if auto_hide { MF_CHECKED } else { MF_UNCHECKED };
+        let check = |on: bool| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
 
         unsafe {
             let _ = AppendMenuW(
                 menu,
-                taskbar_flags,
+                MF_STRING,
+                CMD_OPEN_SPOTLIGHT,
+                w!("Spotlight 搜索 (Alt + Space)"),
+            );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(
+                menu,
+                check(state.native_taskbar_hidden),
                 CMD_TOGGLE_TASKBAR,
                 w!("隐藏 Windows 原生任务栏"),
             );
+            let _ = AppendMenuW(menu, check(state.auto_hide), CMD_TOGGLE_AUTO_HIDE, w!("自动隐藏 Dock"));
             let _ = AppendMenuW(
                 menu,
-                autohide_flags,
-                CMD_TOGGLE_AUTO_HIDE,
-                w!("自动隐藏 Dock"),
+                check(state.menubar_enabled),
+                CMD_TOGGLE_MENUBAR,
+                w!("显示顶部 Mac 菜单栏"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                check(state.desktop_icons_hidden),
+                CMD_TOGGLE_DESKTOP_ICONS,
+                w!("隐藏桌面图标"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                check(state.widget_enabled),
+                CMD_TOGGLE_WIDGET,
+                w!("显示桌面时钟日历组件"),
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(
@@ -82,7 +109,7 @@ impl TrayIcon {
                 menu,
                 MF_STRING,
                 CMD_EXIT,
-                w!("退出 SilkDock（恢复原生任务栏）"),
+                w!("退出 SilkDock（恢复任务栏与桌面）"),
             );
 
             let mut pt = POINT::default();

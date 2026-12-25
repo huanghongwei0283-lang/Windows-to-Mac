@@ -1,10 +1,11 @@
 use crate::config::{DockConfig, PinnedApp};
 use crate::layout::{
-    DockLayoutFrame, ItemLayout, RectF, TooltipLayout, compute_effective_icon_size,
+    DockItemKind, DockLayoutFrame, ItemLayout, RectF, TooltipLayout, compute_effective_icon_size,
     compute_strip_logical_height, raised_cosine_scale,
 };
 use crate::spring::{BounceMode, BounceState, Spring, SpringParams};
 
+pub const START_BUTTON_KEY: &str = "__silkdock_start__";
 const SEPARATOR_WIDTH: f32 = 1.0;
 const SEPARATOR_SIDE_GAP: f32 = 9.0;
 const DOT_BOTTOM_OFFSET: f32 = 4.0;
@@ -45,6 +46,7 @@ pub struct RunningWindowGroup {
 #[derive(Debug, Clone)]
 pub struct DockItemState {
     pub id: u64,
+    pub kind: DockItemKind,
     pub key: AppKey,
     pub label: String,
     pub target: String,
@@ -146,13 +148,37 @@ impl DockModel {
 
     fn rebuild_pinned(&mut self) {
         let pinned_apps: Vec<PinnedApp> = self.config.pinned.clone();
-        let mut new_items = Vec::with_capacity(pinned_apps.len() + self.items.len());
+        let extra = usize::from(self.config.behavior.show_start_button);
+        let mut new_items = Vec::with_capacity(extra + pinned_apps.len() + self.items.len());
+        if self.config.behavior.show_start_button {
+            let id = self.next_id;
+            self.next_id += 1;
+            new_items.push(DockItemState {
+                id,
+                kind: DockItemKind::StartButton,
+                key: AppKey(START_BUTTON_KEY.to_string()),
+                label: "开始".to_string(),
+                target: String::new(),
+                args: None,
+                icon_override: None,
+                pinned: true,
+                window_handles: Vec::new(),
+                focused: false,
+                scale_spring: Spring::new(1.0),
+                center_x_spring: Spring::new(0.0),
+                presence_spring: Spring::new(1.0),
+                bounce: BounceState::default(),
+                tooltip_alpha: Spring::new(0.0),
+                has_positioned: false,
+            });
+        }
         for app in pinned_apps {
             let key = AppKey::from_target(&app.target);
             let id = self.next_id;
             self.next_id += 1;
             new_items.push(DockItemState {
                 id,
+                kind: DockItemKind::App,
                 key,
                 label: app.name,
                 target: app.target,
@@ -192,7 +218,11 @@ impl DockModel {
             if group.hwnds.is_empty() {
                 continue;
             }
-            if let Some(existing) = self.items.iter_mut().find(|i| i.key == group.key) {
+            if let Some(existing) = self
+                .items
+                .iter_mut()
+                .find(|i| i.kind == DockItemKind::App && i.key == group.key)
+            {
                 let was_waiting_launch = existing.bounce.mode() == Some(BounceMode::Launch);
                 existing.window_handles = group.hwnds.clone();
                 if let Some(fh) = focused_hwnd
@@ -214,6 +244,7 @@ impl DockModel {
                 presence.set_target(1.0);
                 self.items.push(DockItemState {
                     id,
+                    kind: DockItemKind::App,
                     key: group.key.clone(),
                     label: group.label.clone(),
                     target: group.exe_path.clone(),
@@ -238,6 +269,23 @@ impl DockModel {
                 item.presence_spring.set_target(0.0);
             }
         }
+    }
+
+    pub fn item_rect_by_id(&self, id: u64) -> Option<RectF> {
+        self.last_frame
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.icon_rect)
+    }
+
+    pub fn item_rect_by_hwnd(&self, hwnd: usize) -> Option<RectF> {
+        let item_id = self
+            .items
+            .iter()
+            .find(|item| item.window_handles.contains(&hwnd))
+            .map(|item| item.id)?;
+        self.item_rect_by_id(item_id)
     }
 
     pub fn trigger_bounce(&mut self, index: usize, mode: BounceMode) {
@@ -535,6 +583,7 @@ impl DockModel {
             let dot_center = (cx, pill_rect.bottom() - DOT_BOTTOM_OFFSET);
             laid_out_items.push(ItemLayout {
                 id: item.id,
+                kind: item.kind,
                 key: item.key.0.clone(),
                 label: item.label.clone(),
                 icon_rect,
@@ -621,6 +670,10 @@ mod tests {
 
     fn sample_config() -> DockConfig {
         DockConfig {
+            behavior: crate::config::BehaviorConfig {
+                show_start_button: false,
+                ..Default::default()
+            },
             pinned: vec![
                 PinnedApp {
                     name: "Explorer".into(),
@@ -643,6 +696,28 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn start_button_inserted_first_and_hwnd_lookup_works() {
+        let mut cfg = sample_config();
+        cfg.behavior.show_start_button = true;
+        let mut model = DockModel::new(cfg, (1920.0, 1080.0));
+        assert_eq!(model.items[0].kind, DockItemKind::StartButton);
+        assert_eq!(model.items[0].key.as_str(), START_BUTTON_KEY);
+
+        let running = vec![RunningWindowGroup {
+            key: AppKey::from_exe_path(r"C:\Windows\explorer.exe"),
+            label: "Explorer".into(),
+            exe_path: r"C:\Windows\explorer.exe".into(),
+            hwnds: vec![42],
+        }];
+        model.sync_running_windows(&running, Some(42));
+        model.step(0.0);
+        assert!(!model.items[0].is_running());
+        assert!(model.items[1].is_running());
+        assert!(model.item_rect_by_hwnd(42).is_some());
+        assert!(model.item_rect_by_hwnd(999).is_none());
     }
 
     #[test]

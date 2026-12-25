@@ -35,6 +35,11 @@ pub fn is_foreground_fullscreen(dock_hwnd: HWND, monitor: &MonitorMetrics) -> bo
         }
     }
 
+    let ex_style = unsafe { GetWindowLongPtrW(fg, windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE) } as u32;
+    if (ex_style & windows::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW.0) != 0 {
+        return false;
+    }
+
     let mut rect = RECT::default();
     if unsafe { GetWindowRect(fg, &mut rect) }.is_err() {
         return false;

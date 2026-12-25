@@ -1,190 +1,50 @@
-use dock_core::{DockLayoutFrame, DockPalette, ItemLayout, RectF, TooltipLayout};
-use windows::System::DispatcherQueueController;
-use windows::UI::Color;
-use windows::UI::Composition::Desktop::DesktopWindowTarget;
-use windows::UI::Composition::{
-    CompositionColorBrush, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual,
-    SpriteVisual,
+use dock_core::{
+    DockItemKind, DockLayoutFrame, DockPalette, IconStyle, ItemLayout, RectF, ResolvedTheme,
+    TooltipLayout,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Device,
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush,
-};
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
-};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1LinearGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
     IDWriteFactory, IDWriteTextFormat,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
-};
-use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
-};
-use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
-use windows::Win32::System::WinRT::{
-    CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
-};
-use windows::core::{Interface, Result, w};
-use windows_numerics::{Vector2, Vector3};
+use windows::core::{Result, w};
+use windows_numerics::Vector2;
 
+use crate::graphics::{GlassSurface, GraphicsCore};
 use crate::icons::IconCache;
 
 pub struct CompositorRenderer {
-    _dispatcher: DispatcherQueueController,
-    _compositor: Compositor,
-    _target: DesktopWindowTarget,
-    root: ContainerVisual,
-    pill_container: ContainerVisual,
-    pill_geometry: CompositionRoundedRectangleGeometry,
-    blur_visual: SpriteVisual,
-    tint_visual: SpriteVisual,
-    tint_brush: CompositionColorBrush,
-    overlay_visual: SpriteVisual,
-    _d3d_device: ID3D11Device,
-    swap_chain: IDXGISwapChain1,
-    _d2d_factory: ID2D1Factory1,
-    _d2d_device: ID2D1Device,
-    d2d_context: ID2D1DeviceContext,
+    surface: GlassSurface,
+    d2d_factory: ID2D1Factory1,
     dwrite_factory: IDWriteFactory,
     tooltip_format: IDWriteTextFormat,
     fallback_format: IDWriteTextFormat,
-    phys_width: u32,
-    phys_height: u32,
     dpi_scale: f32,
-    last_tint: Option<Color>,
-    has_host_backdrop: bool,
 }
 
 impl CompositorRenderer {
     pub fn new(
+        core: &GraphicsCore,
         hwnd: HWND,
         phys_width: u32,
         phys_height: u32,
         dpi_scale: f32,
-        existing_dispatcher: Option<DispatcherQueueController>,
     ) -> Result<Self> {
-        let w_px = phys_width.max(1);
-        let h_px = phys_height.max(1);
+        let surface = GlassSurface::new(core, hwnd, phys_width, phys_height, dpi_scale)?;
 
-        let dispatcher = match existing_dispatcher {
-            Some(d) => d,
-            None => unsafe {
-                let opts = DispatcherQueueOptions {
-                    dwSize: size_of::<DispatcherQueueOptions>() as u32,
-                    threadType: DQTYPE_THREAD_CURRENT,
-                    apartmentType: DQTAT_COM_STA,
-                };
-                CreateDispatcherQueueController(opts)?
-            },
-        };
-
-        let compositor = Compositor::new()?;
-        let desktop_interop: ICompositorDesktopInterop = compositor.cast()?;
-        let target = unsafe { desktop_interop.CreateDesktopWindowTarget(hwnd, true)? };
-
-        let root = compositor.CreateContainerVisual()?;
-        root.SetSize(Vector2 {
-            x: w_px as f32,
-            y: h_px as f32,
-        })?;
-        target.SetRoot(&root)?;
-
-        // Rounded frosted glass pill layer (animated strictly inside GPU visual tree).
-        let pill_container = compositor.CreateContainerVisual()?;
-        let pill_geometry = compositor.CreateRoundedRectangleGeometry()?;
-        let clip = compositor.CreateGeometricClipWithGeometry(&pill_geometry)?;
-        pill_container.SetClip(&clip)?;
-
-        let blur_visual = compositor.CreateSpriteVisual()?;
-        let has_host_backdrop = match compositor.CreateHostBackdropBrush() {
-            Ok(backdrop) => {
-                let _ = blur_visual.SetBrush(&backdrop);
-                true
-            }
-            Err(_) => false,
-        };
-
-        let tint_visual = compositor.CreateSpriteVisual()?;
-        let initial_color = Color {
-            A: 120,
-            R: 245,
-            G: 247,
-            B: 252,
-        };
-        let tint_brush = compositor.CreateColorBrushWithColor(initial_color)?;
-        tint_visual.SetBrush(&tint_brush)?;
-
-        let pill_children = pill_container.Children()?;
-        pill_children.InsertAtBottom(&blur_visual)?;
-        pill_children.InsertAtTop(&tint_visual)?;
-
-        // Direct3D 11 + Direct2D 1.1 + Composition swap chain for crisp icons, borders, dots, tooltips.
-        let d3d_device = create_d3d_device()?;
-        let dxgi_device: IDXGIDevice = d3d_device.cast()?;
-        let dxgi_adapter = unsafe { dxgi_device.GetAdapter()? };
-        let dxgi_factory: IDXGIFactory2 = unsafe { dxgi_adapter.GetParent()? };
-
-        let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: w_px,
-            Height: h_px,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            Stereo: false.into(),
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
-            Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-            Flags: 0,
-        };
-        let swap_chain = unsafe {
-            dxgi_factory.CreateSwapChainForComposition(&d3d_device, &sc_desc, None)?
-        };
-
-        let compositor_interop: ICompositorInterop = compositor.cast()?;
-        let surface = unsafe { compositor_interop.CreateCompositionSurfaceForSwapChain(&swap_chain)? };
-        let surface_brush = compositor.CreateSurfaceBrushWithSurface(&surface)?;
-        let overlay_visual = compositor.CreateSpriteVisual()?;
-        overlay_visual.SetBrush(&surface_brush)?;
-        overlay_visual.SetSize(Vector2 {
-            x: w_px as f32,
-            y: h_px as f32,
-        })?;
-
-        let root_children = root.Children()?;
-        root_children.InsertAtBottom(&pill_container)?;
-        root_children.InsertAtTop(&overlay_visual)?;
-
-        let d2d_factory: ID2D1Factory1 =
-            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
-        let d2d_device = unsafe { d2d_factory.CreateDevice(&dxgi_device)? };
-        let d2d_context =
-            unsafe { d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)? };
-
-        let dwrite_factory: IDWriteFactory =
-            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         let tooltip_format = unsafe {
-            dwrite_factory.CreateTextFormat(
+            core.dwrite_factory.CreateTextFormat(
                 w!("Microsoft YaHei UI"),
                 None,
                 DWRITE_FONT_WEIGHT_MEDIUM,
@@ -201,13 +61,13 @@ impl CompositorRenderer {
         }
 
         let fallback_format = unsafe {
-            dwrite_factory.CreateTextFormat(
+            core.dwrite_factory.CreateTextFormat(
                 w!("Segoe UI"),
                 None,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                20.0,
+                19.0,
                 w!("en-US"),
             )?
         };
@@ -216,101 +76,27 @@ impl CompositorRenderer {
             let _ = fallback_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
 
-        let mut renderer = Self {
-            _dispatcher: dispatcher,
-            _compositor: compositor,
-            _target: target,
-            root,
-            pill_container,
-            pill_geometry,
-            blur_visual,
-            tint_visual,
-            tint_brush,
-            overlay_visual,
-            _d3d_device: d3d_device,
-            swap_chain,
-            _d2d_factory: d2d_factory,
-            _d2d_device: d2d_device,
-            d2d_context,
-            dwrite_factory,
+        Ok(Self {
+            surface,
+            d2d_factory: core.d2d_factory.clone(),
+            dwrite_factory: core.dwrite_factory.clone(),
             tooltip_format,
             fallback_format,
-            phys_width: w_px,
-            phys_height: h_px,
             dpi_scale: dpi_scale.max(0.5),
-            last_tint: None,
-            has_host_backdrop,
-        };
-        renderer.bind_backbuffer_target()?;
-        Ok(renderer)
-    }
-
-    pub fn take_dispatcher(&self) -> DispatcherQueueController {
-        self._dispatcher.clone()
+        })
     }
 
     pub fn resize(&mut self, phys_width: u32, phys_height: u32, dpi_scale: f32) -> Result<()> {
-        let w_px = phys_width.max(1);
-        let h_px = phys_height.max(1);
         self.dpi_scale = dpi_scale.max(0.5);
-
-        if w_px == self.phys_width && h_px == self.phys_height {
-            let dpi = self.dpi_scale * 96.0;
-            unsafe {
-                self.d2d_context.SetDpi(dpi, dpi);
-            }
-            return Ok(());
-        }
-
-        unsafe {
-            self.d2d_context.SetTarget(None);
-            self.swap_chain.ResizeBuffers(
-                2,
-                w_px,
-                h_px,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_SWAP_CHAIN_FLAG(0),
-            )?;
-        }
-        self.phys_width = w_px;
-        self.phys_height = h_px;
-        let sz = Vector2 {
-            x: w_px as f32,
-            y: h_px as f32,
-        };
-        self.root.SetSize(sz)?;
-        self.overlay_visual.SetSize(sz)?;
-        self.bind_backbuffer_target()?;
-        Ok(())
+        self.surface.resize(phys_width, phys_height, dpi_scale)
     }
 
-    fn bind_backbuffer_target(&mut self) -> Result<()> {
-        let dxgi_surface: IDXGISurface = unsafe { self.swap_chain.GetBuffer(0)? };
-        let dpi = self.dpi_scale * 96.0;
-        let props = D2D1_BITMAP_PROPERTIES1 {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: dpi,
-            dpiY: dpi,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-            ..Default::default()
-        };
-        let target_bitmap =
-            unsafe { self.d2d_context.CreateBitmapFromDxgiSurface(&dxgi_surface, Some(&props))? };
-        unsafe {
-            self.d2d_context.SetDpi(dpi, dpi);
-            self.d2d_context.SetTarget(&target_bitmap);
-        }
-        Ok(())
-    }
-
-    /// Returns `Ok(true)` normally, `Ok(false)` if device was lost and needs recreation.
+    /// Returns `Ok(true)` normally, `Ok(false)` if GPU device was lost.
     pub fn render_frame(
         &mut self,
         frame: &DockLayoutFrame,
         palette: &DockPalette,
+        icon_style: IconStyle,
         icons: &mut IconCache,
         item_sources: &[(u64, String, Option<usize>)],
     ) -> Result<bool> {
@@ -319,92 +105,53 @@ impl CompositorRenderer {
         let pill_visible = frame.visibility > 0.01 && pill.w > 2.0 && pill.h > 2.0;
 
         if pill_visible {
-            let px = pill.x * s;
-            let py = pill.y * s;
-            let pw = pill.w * s;
-            let ph = pill.h * s;
-            let r = (frame.pill_corner_radius * s).min(ph * 0.5);
-
-            self.pill_container.SetOffset(Vector3 {
-                x: px,
-                y: py,
-                z: 0.0,
-            })?;
-            let size_vec = Vector2 { x: pw, y: ph };
-            self.pill_container.SetSize(size_vec)?;
-            self.pill_geometry.SetSize(size_vec)?;
-            self.pill_geometry.SetCornerRadius(Vector2 { x: r, y: r })?;
-            self.blur_visual.SetSize(size_vec)?;
-            self.tint_visual.SetSize(size_vec)?;
-
-            // When HostBackdropBrush is unavailable, bump alpha slightly so glass remains legible.
-            let alpha_boost = if self.has_host_backdrop { 0.0 } else { 0.34 };
-            let target_tint = Color {
-                A: ((palette.pill_tint_rgba[3] + alpha_boost).clamp(0.0, 0.96) * 255.0) as u8,
-                R: (palette.pill_tint_rgba[0].clamp(0.0, 1.0) * 255.0) as u8,
-                G: (palette.pill_tint_rgba[1].clamp(0.0, 1.0) * 255.0) as u8,
-                B: (palette.pill_tint_rgba[2].clamp(0.0, 1.0) * 255.0) as u8,
-            };
-            if self.last_tint != Some(target_tint) {
-                self.tint_brush.SetColor(target_tint)?;
-                self.last_tint = Some(target_tint);
-            }
+            self.surface.update_glass_rect(
+                pill.x * s,
+                pill.y * s,
+                pill.w * s,
+                pill.h * s,
+                frame.pill_corner_radius * s,
+                palette.pill_tint_rgba,
+                1.0,
+            )?;
         } else {
-            self.pill_container.SetSize(Vector2 { x: 0.0, y: 0.0 })?;
+            self.surface.hide_glass()?;
         }
 
-        unsafe {
-            self.d2d_context.BeginDraw();
-            self.d2d_context.Clear(Some(&D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.0,
-            }));
+        self.surface.begin_draw();
+        if pill_visible {
+            let ctx = self.surface.d2d();
+            self.draw_pill_borders(ctx, pill, frame.pill_corner_radius, palette);
 
-            if pill_visible {
-                self.draw_pill_borders(pill, frame.pill_corner_radius, palette);
-
-                if let Some(sep_x) = frame.separator_x {
-                    self.draw_separator(sep_x, pill, palette);
-                }
-
-                for item in &frame.items {
-                    let (exe_path, first_hwnd) = item_sources
-                        .iter()
-                        .find(|(id, _, _)| *id == item.id)
-                        .map(|(_, path, hwnd)| (path.as_str(), *hwnd))
-                        .unwrap_or(("", None));
-                    self.draw_item(item, exe_path, first_hwnd, palette, icons);
-                }
-
-                if let Some(ref tooltip) = frame.tooltip {
-                    self.draw_tooltip(tooltip, frame.strip_width, palette);
-                }
+            if let Some(sep_x) = frame.separator_x {
+                self.draw_separator(ctx, sep_x, pill, palette);
             }
 
-            let end_res = self.d2d_context.EndDraw(None, None);
-            if let Err(err) = end_res {
-                let code = err.code();
-                if code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET {
-                    return Ok(false);
-                }
-                return Err(err);
+            for item in &frame.items {
+                let (exe_path, first_hwnd) = item_sources
+                    .iter()
+                    .find(|(id, _, _)| *id == item.id)
+                    .map(|(_, path, hwnd)| (path.as_str(), *hwnd))
+                    .unwrap_or(("", None));
+                self.draw_item(ctx, item, exe_path, first_hwnd, palette, icon_style, icons);
             }
 
-            let present_hr = self.swap_chain.Present(0, DXGI_PRESENT(0));
-            if present_hr == DXGI_ERROR_DEVICE_REMOVED || present_hr == DXGI_ERROR_DEVICE_RESET {
-                return Ok(false);
+            if let Some(ref tooltip) = frame.tooltip {
+                self.draw_tooltip(ctx, tooltip, frame.strip_width, palette);
             }
         }
-
-        Ok(true)
+        self.surface.end_draw_and_present()
     }
 
-    fn draw_pill_borders(&self, pill: RectF, corner_radius: f32, palette: &DockPalette) {
+    fn draw_pill_borders(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        pill: RectF,
+        corner_radius: f32,
+        palette: &DockPalette,
+    ) {
         let r = corner_radius.min(pill.h * 0.5);
-        // Subtle outer ambient shadow stroke below bottom edge.
-        if let Ok(shadow_brush) = self.make_brush(palette.pill_shadow) {
+        if let Ok(shadow_brush) = make_brush(ctx, palette.pill_shadow) {
             let shadow_rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: pill.x + 0.5,
@@ -416,12 +163,11 @@ impl CompositorRenderer {
                 radiusY: r,
             };
             unsafe {
-                self.d2d_context.DrawRoundedRectangle(&shadow_rr, &shadow_brush, 1.5, None);
+                ctx.DrawRoundedRectangle(&shadow_rr, &shadow_brush, 1.6, None);
             }
         }
 
-        // Crisp outer border ring.
-        if let Ok(outer_brush) = self.make_brush(palette.pill_border_outer) {
+        if let Ok(outer_brush) = make_brush(ctx, palette.pill_border_outer) {
             let outer_rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: pill.x + 0.5,
@@ -433,33 +179,47 @@ impl CompositorRenderer {
                 radiusY: r,
             };
             unsafe {
-                self.d2d_context.DrawRoundedRectangle(&outer_rr, &outer_brush, 1.0, None);
+                ctx.DrawRoundedRectangle(&outer_rr, &outer_brush, 1.0, None);
             }
         }
 
-        // Inner specular glass highlight rim (macOS frosted rim effect).
-        if let Ok(inner_brush) = self.make_brush(palette.pill_border_inner_highlight) {
-            let inner_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: pill.x + 1.25,
-                    top: pill.y + 1.25,
-                    right: pill.right() - 1.25,
-                    bottom: pill.bottom() - 1.25,
-                },
-                radiusX: (r - 1.0).max(0.0),
-                radiusY: (r - 1.0).max(0.0),
-            };
+        // Top-to-bottom specular inner rim around the frosted glass pill.
+        let inner_rect = D2D_RECT_F {
+            left: pill.x + 1.25,
+            top: pill.y + 1.25,
+            right: pill.right() - 1.25,
+            bottom: pill.bottom() - 1.25,
+        };
+        let inner_rr = D2D1_ROUNDED_RECT {
+            rect: inner_rect,
+            radiusX: (r - 1.0).max(0.0),
+            radiusY: (r - 1.0).max(0.0),
+        };
+        let hi = palette.pill_border_inner_highlight;
+        if let Ok(rim_brush) = make_vertical_gradient(
+            ctx,
+            inner_rect.top,
+            inner_rect.bottom,
+            hi,
+            [hi[0], hi[1], hi[2], hi[3] * 0.25],
+        ) {
             unsafe {
-                self.d2d_context.DrawRoundedRectangle(&inner_rr, &inner_brush, 1.0, None);
+                ctx.DrawRoundedRectangle(&inner_rr, &rim_brush, 1.0, None);
             }
         }
     }
 
-    fn draw_separator(&self, sep_x: f32, pill: RectF, palette: &DockPalette) {
-        if let Ok(brush) = self.make_brush(palette.separator_color) {
+    fn draw_separator(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        sep_x: f32,
+        pill: RectF,
+        palette: &DockPalette,
+    ) {
+        if let Ok(brush) = make_brush(ctx, palette.separator_color) {
             let pad = (pill.h * 0.22).max(10.0);
             unsafe {
-                self.d2d_context.DrawLine(
+                ctx.DrawLine(
                     Vector2 {
                         x: sep_x + 0.5,
                         y: pill.y + pad,
@@ -476,90 +236,81 @@ impl CompositorRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_item(
         &self,
+        ctx: &ID2D1DeviceContext,
         item: &ItemLayout,
         exe_path: &str,
         first_hwnd: Option<usize>,
         palette: &DockPalette,
+        icon_style: IconStyle,
         icons: &mut IconCache,
     ) {
         let ir = item.icon_rect;
         if ir.w < 4.0 || ir.h < 4.0 {
             return;
         }
+        let presence = item.presence.clamp(0.0, 1.0);
+        let hover_t = ((item.scale - 1.0) / 0.62).clamp(0.0, 1.0);
 
-        // Soft contact shadow ellipse underneath lifted/magnified icon.
-        let lift = ((item.scale - 1.0) * 0.55 + item.bounce_offset_y * 0.025).clamp(0.0, 1.0);
-        if lift > 0.05 {
-            let shadow_alpha = (0.20 * (1.0 - item.bounce_offset_y / 48.0).clamp(0.25, 1.0) * lift)
-                .clamp(0.0, 0.24);
-            if let Ok(brush) = self.make_brush([0.0, 0.0, 0.0, shadow_alpha]) {
-                let ellipse = D2D1_ELLIPSE {
-                    point: Vector2 {
-                        x: ir.center_x(),
-                        y: ir.bottom() + item.bounce_offset_y - 1.0,
-                    },
-                    radiusX: ir.w * 0.34,
-                    radiusY: 3.0,
-                };
-                unsafe {
-                    self.d2d_context.FillEllipse(&ellipse, &brush);
-                }
+        // Multi-layer soft grounded shadow under squircle icon.
+        let bounce_fade = (1.0 - item.bounce_offset_y / 48.0).clamp(0.32, 1.0);
+        let base_shadow = (0.14 + 0.14 * hover_t) * bounce_fade * presence;
+        if let Ok(amb_brush) = make_brush(ctx, [0.0, 0.0, 0.0, base_shadow * 0.62]) {
+            let r = ir.w * 0.23;
+            let amb_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: ir.x + 1.0,
+                    top: ir.y + 3.0 + hover_t * 2.0 + item.bounce_offset_y * 0.45,
+                    right: ir.right() - 1.0,
+                    bottom: ir.bottom() + 3.0 + hover_t * 2.0 + item.bounce_offset_y * 0.45,
+                },
+                radiusX: r,
+                radiusY: r,
+            };
+            unsafe {
+                ctx.FillRoundedRectangle(&amb_rr, &amb_brush);
+            }
+        }
+        if let Ok(contact_brush) = make_brush(ctx, [0.0, 0.0, 0.0, base_shadow * 0.85]) {
+            let ellipse = D2D1_ELLIPSE {
+                point: Vector2 {
+                    x: ir.center_x(),
+                    y: ir.bottom() + item.bounce_offset_y - 0.5,
+                },
+                radiusX: ir.w * 0.36,
+                radiusY: 2.6 + hover_t * 0.8,
+            };
+            unsafe {
+                ctx.FillEllipse(&ellipse, &contact_brush);
             }
         }
 
-        let dest = D2D_RECT_F {
-            left: ir.x,
-            top: ir.y,
-            right: ir.right(),
-            bottom: ir.bottom(),
-        };
-
-        if let Some(bitmap) = icons.get_or_load(&self.d2d_context, &item.key, exe_path, first_hwnd) {
-            unsafe {
-                self.d2d_context.DrawBitmap(
-                    &bitmap,
-                    Some(&dest),
-                    item.presence.clamp(0.0, 1.0),
-                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                    None,
-                    None,
-                );
-            }
+        if item.kind == DockItemKind::StartButton {
+            self.draw_glossy_start_button(ctx, ir, hover_t, presence);
         } else {
-            // Crisp rounded fallback squircle tile with app initial.
-            let mut bg = palette.fallback_tile_bg;
-            bg[3] *= item.presence.clamp(0.0, 1.0);
-            if let Ok(bg_brush) = self.make_brush(bg) {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: dest,
-                    radiusX: ir.w * 0.24,
-                    radiusY: ir.h * 0.24,
-                };
-                unsafe {
-                    self.d2d_context.FillRoundedRectangle(&rr, &bg_brush);
+            let cached = icons.get_or_load(ctx, &item.key, exe_path, first_hwnd);
+            match icon_style {
+                IconStyle::MacosGloss => {
+                    self.draw_macos_gloss_icon(ctx, item, &cached, palette, hover_t, presence);
                 }
-            }
-            let initial: String = item
-                .label
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().collect())
-                .unwrap_or_else(|| "?".to_string());
-            let mut fg = palette.fallback_tile_text;
-            fg[3] *= item.presence.clamp(0.0, 1.0);
-            if let Ok(fg_brush) = self.make_brush(fg) {
-                let wide: Vec<u16> = initial.encode_utf16().collect();
-                unsafe {
-                    self.d2d_context.DrawText(
-                        &wide,
-                        &self.fallback_format,
-                        &dest,
-                        &fg_brush,
-                        windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                    );
+                IconStyle::Raw => {
+                    let dest = to_d2d_rect(ir);
+                    if let Some(ref bitmap) = cached.bitmap {
+                        unsafe {
+                            ctx.DrawBitmap(
+                                bitmap,
+                                Some(&dest),
+                                presence,
+                                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                                None,
+                                None,
+                            );
+                        }
+                    } else {
+                        self.draw_fallback_tile(ctx, item, palette, dest, presence);
+                    }
                 }
             }
         }
@@ -571,21 +322,21 @@ impl CompositorRenderer {
             } else {
                 palette.dot_running
             };
-            if let Ok(dot_brush) = self.make_brush(dot_color) {
+            if let Ok(dot_brush) = make_brush(ctx, dot_color) {
                 let (dx, dy) = item.dot_center;
                 if item.focused {
                     let rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
-                            left: dx - 4.0,
+                            left: dx - 4.2,
                             top: dy - 2.0,
-                            right: dx + 4.0,
+                            right: dx + 4.2,
                             bottom: dy + 2.0,
                         },
                         radiusX: 2.0,
                         radiusY: 2.0,
                     };
                     unsafe {
-                        self.d2d_context.FillRoundedRectangle(&rr, &dot_brush);
+                        ctx.FillRoundedRectangle(&rr, &dot_brush);
                     }
                 } else {
                     let ellipse = D2D1_ELLIPSE {
@@ -594,14 +345,387 @@ impl CompositorRenderer {
                         radiusY: 2.1,
                     };
                     unsafe {
-                        self.d2d_context.FillEllipse(&ellipse, &dot_brush);
+                        ctx.FillEllipse(&ellipse, &dot_brush);
                     }
                 }
             }
         }
     }
 
-    fn draw_tooltip(&self, tooltip: &TooltipLayout, strip_width: f32, palette: &DockPalette) {
+    fn draw_macos_gloss_icon(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        item: &ItemLayout,
+        cached: &crate::icons::CachedIcon,
+        palette: &DockPalette,
+        hover_t: f32,
+        presence: f32,
+    ) {
+        let ir = item.icon_rect;
+        let rect = to_d2d_rect(ir);
+        let radius = ir.w * 0.225;
+        let tile_rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: radius,
+            radiusY: radius,
+        };
+
+        // 1. Squircle gradient plate blended subtly with the icon's dominant accent hue.
+        let [ar, ag, ab] = cached.accent_rgb;
+        let (top_color, bottom_color) = match palette.theme {
+            ResolvedTheme::Light => (
+                [
+                    lerp(0.99, ar, 0.14),
+                    lerp(0.99, ag, 0.14),
+                    lerp(1.00, ab, 0.14),
+                    0.96 * presence,
+                ],
+                [
+                    lerp(0.87, ar, 0.24),
+                    lerp(0.89, ag, 0.24),
+                    lerp(0.93, ab, 0.24),
+                    0.96 * presence,
+                ],
+            ),
+            ResolvedTheme::Dark => (
+                [
+                    lerp(0.28, ar, 0.22),
+                    lerp(0.30, ag, 0.22),
+                    lerp(0.34, ab, 0.22),
+                    0.94 * presence,
+                ],
+                [
+                    lerp(0.14, ar, 0.18),
+                    lerp(0.16, ag, 0.18),
+                    lerp(0.20, ab, 0.18),
+                    0.96 * presence,
+                ],
+            ),
+        };
+
+        if let Ok(plate_brush) =
+            make_vertical_gradient(ctx, rect.top, rect.bottom, top_color, bottom_color)
+        {
+            unsafe {
+                ctx.FillRoundedRectangle(&tile_rr, &plate_brush);
+            }
+        }
+
+        // 2. Clip inner content + curved Apple glass specular sheen to squircle geometry.
+        let geom = unsafe { self.d2d_factory.CreateRoundedRectangleGeometry(&tile_rr) }.ok();
+        let pushed_layer = if let Some(ref g) = geom {
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: rect,
+                geometricMask: std::mem::ManuallyDrop::new(Some(g.clone().into())),
+                maskAntialiasMode:
+                    windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: windows_numerics::Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            unsafe {
+                ctx.PushLayer(&params, None);
+            }
+            true
+        } else {
+            false
+        };
+
+        if let Some(ref bitmap) = cached.bitmap {
+            let inset_ratio = if cached.is_full_bleed { 0.045 } else { 0.13 };
+            let inset = ir.w * inset_ratio;
+            let icon_dest = D2D_RECT_F {
+                left: rect.left + inset,
+                top: rect.top + inset,
+                right: rect.right - inset,
+                bottom: rect.bottom - inset,
+            };
+            unsafe {
+                ctx.DrawBitmap(
+                    bitmap,
+                    Some(&icon_dest),
+                    presence,
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                    None,
+                    None,
+                );
+            }
+        } else {
+            self.draw_fallback_tile(ctx, item, palette, rect, presence);
+        }
+
+        // Curved upper-half glossy specular glass sheen.
+        self.draw_curved_sheen(ctx, ir, (0.28 + hover_t * 0.12) * presence);
+
+        if pushed_layer {
+            unsafe {
+                ctx.PopLayer();
+            }
+        }
+
+        // 3. Crisp 1px vertical gradient inner specular rim + subtle outer dark contour.
+        self.draw_squircle_rims(ctx, rect, radius, 0.56 * presence, 0.22 * presence);
+    }
+
+    fn draw_glossy_start_button(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        ir: RectF,
+        hover_t: f32,
+        presence: f32,
+    ) {
+        let rect = to_d2d_rect(ir);
+        let radius = ir.w * 0.225;
+        let tile_rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: radius,
+            radiusY: radius,
+        };
+
+        // Vibrant macOS sapphire-to-azure glass squircle.
+        let top_boost = hover_t * 0.07;
+        let top_col = [
+            (0.22 + top_boost).min(1.0),
+            (0.71 + top_boost).min(1.0),
+            1.0,
+            0.98 * presence,
+        ];
+        let bot_col = [
+            (0.08 + top_boost * 0.5).min(1.0),
+            (0.38 + top_boost * 0.5).min(1.0),
+            0.90,
+            0.98 * presence,
+        ];
+        if let Ok(bg_brush) = make_vertical_gradient(ctx, rect.top, rect.bottom, top_col, bot_col) {
+            unsafe {
+                ctx.FillRoundedRectangle(&tile_rr, &bg_brush);
+            }
+        }
+
+        let geom = unsafe { self.d2d_factory.CreateRoundedRectangleGeometry(&tile_rr) }.ok();
+        let pushed = if let Some(ref g) = geom {
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: rect,
+                geometricMask: std::mem::ManuallyDrop::new(Some(g.clone().into())),
+                maskAntialiasMode:
+                    windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: windows_numerics::Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            unsafe {
+                ctx.PushLayer(&params, None);
+            }
+            true
+        } else {
+            false
+        };
+
+        // Subtle inner ambient glow behind panes.
+        if let Ok(glow_brush) = make_brush(ctx, [1.0, 1.0, 1.0, (0.12 + hover_t * 0.06) * presence]) {
+            let glow = D2D1_ELLIPSE {
+                point: Vector2 {
+                    x: ir.center_x(),
+                    y: ir.y + ir.h * 0.52,
+                },
+                radiusX: ir.w * 0.34,
+                radiusY: ir.h * 0.34,
+            };
+            unsafe {
+                ctx.FillEllipse(&glow, &glow_brush);
+            }
+        }
+
+        // 4 crisp frosted-white rounded Fluent window panes.
+        let grid_size = ir.w * 0.50;
+        let gap = (ir.w * 0.055).max(2.0);
+        let pane_size = (grid_size - gap) * 0.5;
+        let start_x = ir.x + (ir.w - grid_size) * 0.5;
+        let start_y = ir.y + (ir.h - grid_size) * 0.5;
+        let pane_r = (pane_size * 0.16).max(1.5);
+
+        if let Ok(pane_shadow) = make_brush(ctx, [0.0, 0.08, 0.28, 0.22 * presence]) {
+            for row in 0..2 {
+                for col in 0..2 {
+                    let px = start_x + col as f32 * (pane_size + gap);
+                    let py = start_y + row as f32 * (pane_size + gap) + 1.0;
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: px,
+                            top: py,
+                            right: px + pane_size,
+                            bottom: py + pane_size,
+                        },
+                        radiusX: pane_r,
+                        radiusY: pane_r,
+                    };
+                    unsafe {
+                        ctx.FillRoundedRectangle(&rr, &pane_shadow);
+                    }
+                }
+            }
+        }
+
+        if let Ok(pane_brush) = make_vertical_gradient(
+            ctx,
+            start_y,
+            start_y + grid_size,
+            [1.0, 1.0, 1.0, 0.98 * presence],
+            [0.86, 0.94, 1.0, 0.92 * presence],
+        ) {
+            for row in 0..2 {
+                for col in 0..2 {
+                    let px = start_x + col as f32 * (pane_size + gap);
+                    let py = start_y + row as f32 * (pane_size + gap);
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: px,
+                            top: py,
+                            right: px + pane_size,
+                            bottom: py + pane_size,
+                        },
+                        radiusX: pane_r,
+                        radiusY: pane_r,
+                    };
+                    unsafe {
+                        ctx.FillRoundedRectangle(&rr, &pane_brush);
+                    }
+                }
+            }
+        }
+
+        self.draw_curved_sheen(ctx, ir, (0.34 + hover_t * 0.12) * presence);
+
+        if pushed {
+            unsafe {
+                ctx.PopLayer();
+            }
+        }
+
+        self.draw_squircle_rims(ctx, rect, radius, 0.64 * presence, 0.24 * presence);
+    }
+
+    fn draw_curved_sheen(&self, ctx: &ID2D1DeviceContext, ir: RectF, top_alpha: f32) {
+        let sheen_ellipse = D2D1_ELLIPSE {
+            point: Vector2 {
+                x: ir.center_x(),
+                y: ir.y + ir.h * 0.04,
+            },
+            radiusX: ir.w * 0.72,
+            radiusY: ir.h * 0.44,
+        };
+        if let Ok(sheen_brush) = make_vertical_gradient(
+            ctx,
+            ir.y,
+            ir.y + ir.h * 0.48,
+            [1.0, 1.0, 1.0, top_alpha.clamp(0.0, 0.65)],
+            [1.0, 1.0, 1.0, 0.0],
+        ) {
+            unsafe {
+                ctx.FillEllipse(&sheen_brush_ellipse_ref(&sheen_ellipse), &sheen_brush);
+            }
+        }
+    }
+
+    fn draw_squircle_rims(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        rect: D2D_RECT_F,
+        radius: f32,
+        inner_alpha: f32,
+        outer_alpha: f32,
+    ) {
+        let inner_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: rect.left + 0.75,
+                top: rect.top + 0.75,
+                right: rect.right - 0.75,
+                bottom: rect.bottom - 0.75,
+            },
+            radiusX: (radius - 0.75).max(0.0),
+            radiusY: (radius - 0.75).max(0.0),
+        };
+        if let Ok(rim_brush) = make_vertical_gradient(
+            ctx,
+            rect.top,
+            rect.bottom,
+            [1.0, 1.0, 1.0, inner_alpha],
+            [1.0, 1.0, 1.0, inner_alpha * 0.14],
+        ) {
+            unsafe {
+                ctx.DrawRoundedRectangle(&inner_rr, &rim_brush, 1.0, None);
+            }
+        }
+
+        let outer_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: rect.left + 0.25,
+                top: rect.top + 0.25,
+                right: rect.right - 0.25,
+                bottom: rect.bottom - 0.25,
+            },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        if let Ok(edge_brush) = make_brush(ctx, [0.0, 0.0, 0.0, outer_alpha]) {
+            unsafe {
+                ctx.DrawRoundedRectangle(&outer_rr, &edge_brush, 0.75, None);
+            }
+        }
+    }
+
+    fn draw_fallback_tile(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        item: &ItemLayout,
+        palette: &DockPalette,
+        dest: D2D_RECT_F,
+        presence: f32,
+    ) {
+        let mut bg = palette.fallback_tile_bg;
+        bg[3] *= presence;
+        if let Ok(bg_brush) = make_brush(ctx, bg) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: dest,
+                radiusX: (dest.right - dest.left) * 0.22,
+                radiusY: (dest.bottom - dest.top) * 0.22,
+            };
+            unsafe {
+                ctx.FillRoundedRectangle(&rr, &bg_brush);
+            }
+        }
+        let initial: String = item
+            .label
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().collect())
+            .unwrap_or_else(|| "?".to_string());
+        let mut fg = palette.fallback_tile_text;
+        fg[3] *= presence;
+        if let Ok(fg_brush) = make_brush(ctx, fg) {
+            let wide: Vec<u16> = initial.encode_utf16().collect();
+            unsafe {
+                ctx.DrawText(
+                    &wide,
+                    &self.fallback_format,
+                    &dest,
+                    &fg_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+
+    fn draw_tooltip(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        tooltip: &TooltipLayout,
+        strip_width: f32,
+        palette: &DockPalette,
+    ) {
         let alpha = tooltip.alpha.clamp(0.0, 1.0);
         if alpha <= 0.02 || tooltip.text.is_empty() {
             return;
@@ -612,8 +736,7 @@ impl CompositorRenderer {
                 .CreateTextLayout(&wide, &self.tooltip_format, 320.0, 32.0)
                 .ok()
                 .and_then(|layout| {
-                    let mut metrics =
-                        windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                    let mut metrics = DWRITE_TEXT_METRICS::default();
                     layout.GetMetrics(&mut metrics).ok()?;
                     Some(metrics.widthIncludingTrailingWhitespace.ceil())
                 })
@@ -644,70 +767,103 @@ impl CompositorRenderer {
         let mut fg = palette.tooltip_text;
         fg[3] *= alpha;
 
-        if let Ok(bg_brush) = self.make_brush(bg) {
+        if let Ok(bg_brush) = make_brush(ctx, bg) {
             unsafe {
-                self.d2d_context.FillRoundedRectangle(&rr, &bg_brush);
+                ctx.FillRoundedRectangle(&rr, &bg_brush);
             }
         }
-        if let Ok(border_brush) = self.make_brush(border) {
+        if let Ok(border_brush) = make_brush(ctx, border) {
             unsafe {
-                self.d2d_context.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
+                ctx.DrawRoundedRectangle(&rr, &border_brush, 1.0, None);
             }
         }
-        if let Ok(fg_brush) = self.make_brush(fg) {
+        if let Ok(fg_brush) = make_brush(ctx, fg) {
             unsafe {
-                self.d2d_context.DrawText(
+                ctx.DrawText(
                     &wide,
                     &self.tooltip_format,
                     &rect,
                     &fg_brush,
-                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
         }
     }
+}
 
-    fn make_brush(&self, rgba: [f32; 4]) -> Result<ID2D1SolidColorBrush> {
-        let color = D2D1_COLOR_F {
-            r: rgba[0],
-            g: rgba[1],
-            b: rgba[2],
-            a: rgba[3],
-        };
-        unsafe { self.d2d_context.CreateSolidColorBrush(&color, None) }
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn sheen_brush_ellipse_ref(e: &D2D1_ELLIPSE) -> D2D1_ELLIPSE {
+    *e
+}
+
+fn to_d2d_rect(r: RectF) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: r.x,
+        top: r.y,
+        right: r.right(),
+        bottom: r.bottom(),
     }
 }
 
-fn create_d3d_device() -> Result<ID3D11Device> {
-    let levels = [
-        D3D_FEATURE_LEVEL_11_1,
-        D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_10_1,
-        D3D_FEATURE_LEVEL_10_0,
-    ];
-    let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-
-    for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
-        let mut device: Option<ID3D11Device> = None;
-        let res = unsafe {
-            D3D11CreateDevice(
-                None,
-                driver,
-                windows::Win32::Foundation::HMODULE::default(),
-                flags,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            )
-        };
-        if res.is_ok()
-            && let Some(dev) = device
-        {
-            return Ok(dev);
-        }
+pub fn make_brush(ctx: &ID2D1DeviceContext, rgba: [f32; 4]) -> Result<ID2D1SolidColorBrush> {
+    unsafe {
+        ctx.CreateSolidColorBrush(
+            &D2D1_COLOR_F {
+                r: rgba[0],
+                g: rgba[1],
+                b: rgba[2],
+                a: rgba[3],
+            },
+            None,
+        )
     }
-    Err(windows::core::Error::from_hresult(windows::core::HRESULT(-1)))
+}
+
+pub fn make_vertical_gradient(
+    ctx: &ID2D1DeviceContext,
+    top_y: f32,
+    bottom_y: f32,
+    top_rgba: [f32; 4],
+    bottom_rgba: [f32; 4],
+) -> Result<ID2D1LinearGradientBrush> {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: D2D1_COLOR_F {
+                r: top_rgba[0],
+                g: top_rgba[1],
+                b: top_rgba[2],
+                a: top_rgba[3],
+            },
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: D2D1_COLOR_F {
+                r: bottom_rgba[0],
+                g: bottom_rgba[1],
+                b: bottom_rgba[2],
+                a: bottom_rgba[3],
+            },
+        },
+    ];
+    unsafe {
+        let collection = ID2D1RenderTarget::CreateGradientStopCollection(
+            ctx,
+            &stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )?;
+        ctx.CreateLinearGradientBrush(
+            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { x: 0.0, y: top_y },
+                endPoint: Vector2 { x: 0.0, y: bottom_y },
+            },
+            None,
+            &collection,
+        )
+    }
 }

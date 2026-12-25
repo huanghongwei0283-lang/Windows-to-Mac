@@ -58,9 +58,17 @@ impl RectF {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DockItemKind {
+    StartButton,
+    #[default]
+    App,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemLayout {
     pub id: u64,
+    pub kind: DockItemKind,
     pub key: String,
     pub label: String,
     pub icon_rect: RectF,

@@ -1,19 +1,22 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_PROPERTIES1, ID2D1Bitmap1, ID2D1DeviceContext};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
-    GetObjectW, HDC, HGDIOBJ, ReleaseDC,
+    GetObjectW, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
-use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_SYSICONINDEX, SHGetFileInfoW, SHGetImageList};
+use windows::Win32::UI::Shell::{
+    IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_SYSICONINDEX,
+    SHGetFileInfoW, SHGetImageList, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetIconInfo, HICON, ICON_BIG,
     ICON_SMALL2, ICONINFO, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
@@ -23,11 +26,19 @@ use windows::core::{HSTRING, PCWSTR};
 const SHIL_EXTRALARGE: i32 = 2;
 const SHIL_JUMBO: i32 = 4;
 const MAX_CACHED_ICONS: usize = 64;
+const DEFAULT_ACCENT_RGB: [f32; 3] = [0.52, 0.62, 0.78];
 
 struct IconPixels {
     width: u32,
     height: u32,
     bgra: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub struct CachedIcon {
+    pub bitmap: Option<ID2D1Bitmap1>,
+    pub accent_rgb: [f32; 3],
+    pub is_full_bleed: bool,
 }
 
 struct OwnedIcon(HICON);
@@ -64,7 +75,7 @@ impl Drop for ScreenDc {
 }
 
 struct CacheEntry {
-    bitmap: Option<ID2D1Bitmap1>,
+    icon: CachedIcon,
     last_used: u64,
 }
 
@@ -91,15 +102,28 @@ impl IconCache {
         key: &str,
         exe_path: &str,
         fallback_hwnd: Option<usize>,
-    ) -> Option<ID2D1Bitmap1> {
+    ) -> CachedIcon {
         self.tick = self.tick.wrapping_add(1);
         if let Some(entry) = self.entries.get_mut(key) {
             entry.last_used = self.tick;
-            return entry.bitmap.clone();
+            return entry.icon.clone();
         }
 
-        let pixels = extract_best_icon_pixels(exe_path, fallback_hwnd);
-        let bitmap = pixels.and_then(|p| create_d2d_bitmap(ctx, &p));
+        let icon = if let Some(pixels) = extract_best_icon_pixels(exe_path, fallback_hwnd) {
+            let (accent_rgb, is_full_bleed) = analyze_icon_pixels(&pixels);
+            let bitmap = create_d2d_bitmap(ctx, &pixels);
+            CachedIcon {
+                bitmap,
+                accent_rgb,
+                is_full_bleed,
+            }
+        } else {
+            CachedIcon {
+                bitmap: None,
+                accent_rgb: DEFAULT_ACCENT_RGB,
+                is_full_bleed: false,
+            }
+        };
 
         if self.entries.len() >= MAX_CACHED_ICONS
             && let Some(oldest_key) = self
@@ -114,11 +138,11 @@ impl IconCache {
         self.entries.insert(
             key.to_string(),
             CacheEntry {
-                bitmap: bitmap.clone(),
+                icon: icon.clone(),
                 last_used: self.tick,
             },
         );
-        bitmap
+        icon
     }
 }
 
@@ -132,22 +156,32 @@ fn create_d2d_bitmap(ctx: &ID2D1DeviceContext, pixels: &IconPixels) -> Option<ID
         dpiY: 96.0,
         ..Default::default()
     };
-    let size = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+    let size = D2D_SIZE_U {
         width: pixels.width,
         height: pixels.height,
     };
     let pitch = pixels.width.saturating_mul(4);
-    unsafe { ctx.CreateBitmap(size, Some(pixels.bgra.as_ptr().cast()), pitch, &props).ok() }
+    unsafe {
+        ctx.CreateBitmap(size, Some(pixels.bgra.as_ptr().cast()), pitch, &props)
+            .ok()
+    }
 }
 
 fn extract_best_icon_pixels(exe_path: &str, fallback_hwnd: Option<usize>) -> Option<IconPixels> {
-    if !exe_path.is_empty() && Path::new(exe_path).exists()
-        && let Some(icon) = extract_shell_icon(exe_path)
-        && let Some(pixels) = hicon_to_premultiplied_bgra(icon.0)
-    {
-        return Some(crop_legacy_jumbo_padding(pixels));
+    if !exe_path.is_empty() && Path::new(exe_path).exists() {
+        // 1. Prefer Windows 11 modern IShellItemImageFactory (256x256 crisp alpha icons).
+        if let Some(pixels) = extract_shell_item_factory_icon(exe_path) {
+            return Some(crop_legacy_jumbo_padding(pixels));
+        }
+        // 2. Fallback to SHGetImageList (SHIL_JUMBO / SHIL_EXTRALARGE).
+        if let Some(icon) = extract_shell_icon(exe_path)
+            && let Some(pixels) = hicon_to_premultiplied_bgra(icon.0)
+        {
+            return Some(crop_legacy_jumbo_padding(pixels));
+        }
     }
 
+    // 3. Fallback to live window icon.
     if let Some(hwnd_raw) = fallback_hwnd {
         let hwnd = HWND(hwnd_raw as *mut _);
         if let Some(hicon) = get_window_icon(hwnd)
@@ -158,6 +192,22 @@ fn extract_best_icon_pixels(exe_path: &str, fallback_hwnd: Option<usize>) -> Opt
     }
 
     None
+}
+
+fn extract_shell_item_factory_icon(path: &str) -> Option<IconPixels> {
+    let hpath = HSTRING::from(path);
+    let factory: IShellItemImageFactory =
+        unsafe { SHCreateItemFromParsingName(PCWSTR(hpath.as_ptr()), None).ok()? };
+    let hbmp = unsafe {
+        factory
+            .GetImage(SIZE { cx: 256, cy: 256 }, SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY)
+            .ok()?
+    };
+    let guard = OwnedGdiObj(hbmp.into());
+    if guard.0.is_invalid() {
+        return None;
+    }
+    hbitmap_to_premultiplied_bgra(hbmp)
 }
 
 fn extract_shell_icon(path: &str) -> Option<OwnedIcon> {
@@ -214,6 +264,73 @@ fn get_window_icon(hwnd: HWND) -> Option<HICON> {
     None
 }
 
+fn hbitmap_to_premultiplied_bgra(hbmp: HBITMAP) -> Option<IconPixels> {
+    let mut bmp = BITMAP::default();
+    let got = unsafe {
+        GetObjectW(
+            hbmp.into(),
+            size_of::<BITMAP>() as i32,
+            Some((&mut bmp as *mut BITMAP).cast()),
+        )
+    };
+    if got == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
+        return None;
+    }
+    let width = bmp.bmWidth as u32;
+    let height = bmp.bmHeight as u32;
+    let dc = ScreenDc(unsafe { GetDC(None) });
+    if dc.0.is_invalid() {
+        return None;
+    }
+
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: bmp.bmWidth,
+            biHeight: -bmp.bmHeight,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bgra = vec![0u8; (width * height * 4) as usize];
+    let lines = unsafe {
+        GetDIBits(
+            dc.0,
+            hbmp,
+            0,
+            height,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    if lines == 0 {
+        return None;
+    }
+
+    let has_alpha = bgra.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
+    if !has_alpha {
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+    for px in bgra.as_chunks_mut::<4>().0 {
+        let a = px[3] as u32;
+        px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+        px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+        px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+    }
+    Some(IconPixels {
+        width,
+        height,
+        bgra,
+    })
+}
+
 fn hicon_to_premultiplied_bgra(hicon: HICON) -> Option<IconPixels> {
     let mut info = ICONINFO::default();
     unsafe { GetIconInfo(hicon, &mut info) }.ok()?;
@@ -247,7 +364,7 @@ fn hicon_to_premultiplied_bgra(hicon: HICON) -> Option<IconPixels> {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: bmp.bmWidth,
-            biHeight: -bmp.bmHeight, // top-down
+            biHeight: -bmp.bmHeight,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -303,7 +420,6 @@ fn hicon_to_premultiplied_bgra(hicon: HICON) -> Option<IconPixels> {
         }
     }
 
-    // Premultiply RGB by alpha for Direct2D composition.
     for px in bgra.as_chunks_mut::<4>().0 {
         let a = px[3] as u32;
         px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
@@ -318,8 +434,76 @@ fn hicon_to_premultiplied_bgra(hicon: HICON) -> Option<IconPixels> {
     })
 }
 
-/// Legacy 48px icons fetched via `SHIL_JUMBO` (256x256) appear stuck in the top-left corner
-/// surrounded by empty transparent pixels. Crop tightly so they scale crisp and centered.
+/// Samples dominant saturated accent RGB and detects full-bleed square/rounded icons.
+fn analyze_icon_pixels(pixels: &IconPixels) -> ([f32; 3], bool) {
+    let mut sum_r = 0.0_f64;
+    let mut sum_g = 0.0_f64;
+    let mut sum_b = 0.0_f64;
+    let mut sum_w = 0.0_f64;
+    let mut opaque_count: usize = 0;
+
+    let step = ((pixels.width.max(pixels.height)) / 64).max(1) as usize;
+    let mut sampled: usize = 0;
+
+    let mut y = 0usize;
+    while y < pixels.height as usize {
+        let mut x = 0usize;
+        while x < pixels.width as usize {
+            let idx = (y * pixels.width as usize + x) * 4;
+            let b = pixels.bgra[idx];
+            let g = pixels.bgra[idx + 1];
+            let r = pixels.bgra[idx + 2];
+            let a = pixels.bgra[idx + 3];
+            sampled += 1;
+            if a > 200 {
+                opaque_count += 1;
+            }
+            if a > 64 {
+                let af = a as f32 / 255.0;
+                // Un-premultiply safely for hue/saturation weighting.
+                let rf = (r as f32 / 255.0 / af).clamp(0.0, 1.0);
+                let gf = (g as f32 / 255.0 / af).clamp(0.0, 1.0);
+                let bf = (b as f32 / 255.0 / af).clamp(0.0, 1.0);
+                let max_c = rf.max(gf).max(bf);
+                let min_c = rf.min(gf).min(bf);
+                let sat = if max_c > 0.01 {
+                    (max_c - min_c) / max_c
+                } else {
+                    0.0
+                };
+                // Favor vibrant mid-bright pixels over flat white/black backgrounds.
+                if sat > 0.14 && max_c > 0.18 && min_c < 0.88 {
+                    let w = (sat * sat * af * (0.4 + 0.6 * max_c)) as f64;
+                    sum_r += rf as f64 * w;
+                    sum_g += gf as f64 * w;
+                    sum_b += bf as f64 * w;
+                    sum_w += w;
+                }
+            }
+            x += step;
+        }
+        y += step;
+    }
+
+    let accent = if sum_w > 0.5 {
+        [
+            (sum_r / sum_w) as f32,
+            (sum_g / sum_w) as f32,
+            (sum_b / sum_w) as f32,
+        ]
+    } else {
+        DEFAULT_ACCENT_RGB
+    };
+
+    let fill_ratio = if sampled > 0 {
+        opaque_count as f32 / sampled as f32
+    } else {
+        0.0
+    };
+    let is_full_bleed = fill_ratio > 0.78;
+    (accent, is_full_bleed)
+}
+
 fn crop_legacy_jumbo_padding(pixels: IconPixels) -> IconPixels {
     if pixels.width < 128 || pixels.height < 128 {
         return pixels;
@@ -351,7 +535,8 @@ fn crop_legacy_jumbo_padding(pixels: IconPixels) -> IconPixels {
         let src_off = (y * pixels.width * 4) as usize;
         let dst_off = (y * side * 4) as usize;
         let row_bytes = (side * 4) as usize;
-        cropped[dst_off..dst_off + row_bytes].copy_from_slice(&pixels.bgra[src_off..src_off + row_bytes]);
+        cropped[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&pixels.bgra[src_off..src_off + row_bytes]);
     }
 
     IconPixels {

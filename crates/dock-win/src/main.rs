@@ -5,15 +5,33 @@ mod app;
 #[cfg(windows)]
 mod compositor;
 #[cfg(windows)]
+mod desktop;
+#[cfg(windows)]
 mod fullscreen;
 #[cfg(windows)]
+mod graphics;
+#[cfg(windows)]
+mod hot_corners;
+#[cfg(windows)]
 mod icons;
+#[cfg(windows)]
+mod input_sim;
+#[cfg(windows)]
+mod menubar;
+#[cfg(windows)]
+mod preview;
+#[cfg(windows)]
+mod spotlight;
 #[cfg(windows)]
 mod taskbar;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
+mod widgets;
+#[cfg(windows)]
 mod win_util;
+#[cfg(windows)]
+mod window_anim;
 #[cfg(windows)]
 mod windows_tracker;
 
@@ -27,9 +45,16 @@ fn main() {
     };
     use windows::core::w;
 
-    // CLI emergency recovery flag.
-    if std::env::args().any(|arg| arg == "--restore-taskbar") {
+    // CLI emergency recovery flags.
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--restore-taskbar") {
         taskbar::restore_native_taskbar_always();
+        if !args.iter().any(|a| a == "--restore-desktop") {
+            return;
+        }
+    }
+    if args.iter().any(|a| a == "--restore-desktop") {
+        desktop::set_desktop_icons_hidden(false);
         return;
     }
 
@@ -37,7 +62,6 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    // Ensure single running instance.
     let mutex = unsafe { CreateMutexW(None, false, w!("Local\\SilkDockSingleInstanceMutex")) };
     let mutex_handle = match mutex {
         Ok(h) => {
@@ -52,10 +76,11 @@ fn main() {
         Err(_) => None,
     };
 
-    // Always restore Windows native taskbar on unexpected panic.
+    // Always restore Windows native taskbar and desktop icons on unexpected panic.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         taskbar::restore_native_taskbar_always();
+        desktop::restore_desktop_icons_if_hidden();
         default_hook(info);
     }));
 
@@ -77,5 +102,7 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("SilkDock targets Windows 11. Build on Windows or check with --target x86_64-pc-windows-msvc.");
+    eprintln!(
+        "SilkDock targets Windows 11. Build on Windows or check with --target x86_64-pc-windows-msvc."
+    );
 }

@@ -9,6 +9,26 @@ pub enum ThemeMode {
     Dark,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IconStyle {
+    #[default]
+    MacosGloss,
+    Raw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CornerAction {
+    #[default]
+    None,
+    MissionControl,
+    ShowDesktop,
+    Spotlight,
+    LockScreen,
+    StartMenu,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
@@ -20,6 +40,7 @@ pub struct AppearanceConfig {
     pub bottom_margin: f32,
     pub theme: ThemeMode,
     pub glass_opacity: f32,
+    pub icon_style: IconStyle,
 }
 
 impl Default for AppearanceConfig {
@@ -33,6 +54,7 @@ impl Default for AppearanceConfig {
             bottom_margin: 8.0,
             theme: ThemeMode::Auto,
             glass_opacity: 0.42,
+            icon_style: IconStyle::MacosGloss,
         }
     }
 }
@@ -80,6 +102,8 @@ pub struct BehaviorConfig {
     pub edge_reveal_px: f32,
     pub show_running_unpinned: bool,
     pub show_tooltip: bool,
+    pub show_start_button: bool,
+    pub restore_desktop_icons_on_exit: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -91,6 +115,122 @@ impl Default for BehaviorConfig {
             edge_reveal_px: 4.0,
             show_running_unpinned: true,
             show_tooltip: true,
+            show_start_button: true,
+            restore_desktop_icons_on_exit: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MenuBarConfig {
+    pub enabled: bool,
+    pub height: f32,
+    pub hide_on_fullscreen: bool,
+    pub show_battery: bool,
+}
+
+impl Default for MenuBarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            height: 28.0,
+            hide_on_fullscreen: true,
+            show_battery: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PreviewConfig {
+    pub enabled: bool,
+    pub hover_delay_ms: u32,
+}
+
+impl Default for PreviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hover_delay_ms: 240,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowAnimationConfig {
+    pub enabled: bool,
+    pub duration_ms: u32,
+}
+
+impl Default for WindowAnimationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            duration_ms: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpotlightConfig {
+    pub enabled: bool,
+    pub hotkey_alt_space: bool,
+}
+
+impl Default for SpotlightConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hotkey_alt_space: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotCornersConfig {
+    pub enabled: bool,
+    pub dwell_ms: u32,
+    pub top_left: CornerAction,
+    pub top_right: CornerAction,
+    pub bottom_left: CornerAction,
+    pub bottom_right: CornerAction,
+}
+
+impl Default for HotCornersConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dwell_ms: 180,
+            top_left: CornerAction::MissionControl,
+            top_right: CornerAction::Spotlight,
+            bottom_left: CornerAction::None,
+            bottom_right: CornerAction::ShowDesktop,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WidgetConfig {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
+    pub hide_desktop_icons: bool,
+}
+
+impl Default for WidgetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            x: None,
+            y: None,
+            hide_desktop_icons: false,
         }
     }
 }
@@ -111,6 +251,12 @@ pub struct DockConfig {
     pub appearance: AppearanceConfig,
     pub animation: AnimationConfig,
     pub behavior: BehaviorConfig,
+    pub menubar: MenuBarConfig,
+    pub preview: PreviewConfig,
+    pub window_animation: WindowAnimationConfig,
+    pub spotlight: SpotlightConfig,
+    pub hot_corners: HotCornersConfig,
+    pub widgets: WidgetConfig,
     pub pinned: Vec<PinnedApp>,
 }
 
@@ -178,6 +324,24 @@ impl DockConfig {
         self.behavior.edge_reveal_px =
             clamp_finite(self.behavior.edge_reveal_px, db.edge_reveal_px, 1.0, 24.0);
 
+        let dm = MenuBarConfig::default();
+        self.menubar.height = clamp_finite(self.menubar.height, dm.height, 22.0, 44.0);
+
+        self.preview.hover_delay_ms = self.preview.hover_delay_ms.clamp(0, 1200);
+        self.window_animation.duration_ms = self.window_animation.duration_ms.clamp(120, 700);
+        self.hot_corners.dwell_ms = self.hot_corners.dwell_ms.clamp(50, 800);
+
+        if let Some(x) = self.widgets.x
+            && !x.is_finite()
+        {
+            self.widgets.x = None;
+        }
+        if let Some(y) = self.widgets.y
+            && !y.is_finite()
+        {
+            self.widgets.y = None;
+        }
+
         self
     }
 }
@@ -190,7 +354,9 @@ mod tests {
     fn round_trip_toml() {
         let mut cfg = DockConfig::default();
         cfg.appearance.theme = ThemeMode::Dark;
+        cfg.appearance.icon_style = IconStyle::Raw;
         cfg.behavior.auto_hide = true;
+        cfg.hot_corners.top_left = CornerAction::Spotlight;
         cfg.pinned.push(PinnedApp {
             name: "Explorer".into(),
             target: r"C:\Windows\explorer.exe".into(),
@@ -201,9 +367,39 @@ mod tests {
         let text = cfg.to_toml_string().expect("serialize");
         let parsed = DockConfig::from_toml_str(&text).expect("deserialize");
         assert_eq!(parsed.appearance.theme, ThemeMode::Dark);
+        assert_eq!(parsed.appearance.icon_style, IconStyle::Raw);
         assert!(parsed.behavior.auto_hide);
+        assert_eq!(parsed.hot_corners.top_left, CornerAction::Spotlight);
         assert_eq!(parsed.pinned.len(), 1);
         assert_eq!(parsed.pinned[0].name, "Explorer");
+    }
+
+    #[test]
+    fn v1_config_upgrades_with_v2_defaults() {
+        let v1_raw = r#"
+[appearance]
+icon_size = 52.0
+theme = "light"
+
+[behavior]
+hide_native_taskbar = true
+auto_hide = false
+
+[[pinned]]
+name = "Explorer"
+target = 'C:\Windows\explorer.exe'
+"#;
+        let cfg = DockConfig::from_toml_str(v1_raw).expect("parse v1 config");
+        assert_eq!(cfg.appearance.icon_size, 52.0);
+        assert_eq!(cfg.appearance.icon_style, IconStyle::MacosGloss);
+        assert!(cfg.behavior.show_start_button);
+        assert!(cfg.behavior.restore_desktop_icons_on_exit);
+        assert!(cfg.menubar.enabled);
+        assert!(cfg.preview.enabled);
+        assert!(cfg.window_animation.enabled);
+        assert!(cfg.spotlight.enabled);
+        assert!(cfg.hot_corners.enabled);
+        assert!(cfg.widgets.enabled);
     }
 
     #[test]
@@ -217,6 +413,14 @@ max_scale = 0.2
 bounce_height = -10.0
 [behavior]
 edge_reveal_px = 100.0
+[menubar]
+height = 120.0
+[preview]
+hover_delay_ms = 5000
+[window_animation]
+duration_ms = 20
+[hot_corners]
+dwell_ms = 9999
 "#;
         let cfg = DockConfig::from_toml_str(raw).expect("parse");
         assert_eq!(cfg.appearance.icon_size, 96.0);
@@ -224,6 +428,10 @@ edge_reveal_px = 100.0
         assert_eq!(cfg.animation.max_scale, 1.0);
         assert_eq!(cfg.animation.bounce_height, 0.0);
         assert_eq!(cfg.behavior.edge_reveal_px, 24.0);
+        assert_eq!(cfg.menubar.height, 44.0);
+        assert_eq!(cfg.preview.hover_delay_ms, 1200);
+        assert_eq!(cfg.window_animation.duration_ms, 120);
+        assert_eq!(cfg.hot_corners.dwell_ms, 800);
     }
 
     #[test]
@@ -231,7 +439,9 @@ edge_reveal_px = 100.0
         let cfg = DockConfig::from_toml_str("").expect("parse empty");
         assert_eq!(cfg.appearance.icon_size, 50.0);
         assert_eq!(cfg.appearance.theme, ThemeMode::Auto);
+        assert_eq!(cfg.appearance.icon_style, IconStyle::MacosGloss);
         assert!(cfg.behavior.hide_native_taskbar);
+        assert!(cfg.behavior.show_start_button);
         assert!(!cfg.behavior.auto_hide);
     }
 }
