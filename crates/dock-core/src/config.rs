@@ -306,6 +306,47 @@ pub fn merge_pinned_apps(
     out
 }
 
+/// Reconciles live Windows 11 taskbar pin additions/removals against `config.pinned`
+/// and `config.unpinned_keys`, leaving custom Dock-only pins untouched.
+/// Returns `true` if `config.pinned` or `config.unpinned_keys` changed.
+pub fn reconcile_windows_pin_diff(
+    config: &mut DockConfig,
+    prev_win_keys: &[String],
+    next_win_keys: &[String],
+) -> bool {
+    let mut changed = false;
+
+    for key in next_win_keys {
+        if !prev_win_keys.iter().any(|p| p.eq_ignore_ascii_case(key)) {
+            let before = config.unpinned_keys.len();
+            config.unpinned_keys.retain(|u| !u.eq_ignore_ascii_case(key));
+            if config.unpinned_keys.len() != before {
+                changed = true;
+            }
+        }
+    }
+
+    for key in prev_win_keys {
+        if !next_win_keys.iter().any(|n| n.eq_ignore_ascii_case(key)) {
+            let before_pinned = config.pinned.len();
+            config
+                .pinned
+                .retain(|p| !crate::model::AppKey::from_target(&p.target).0.eq_ignore_ascii_case(key));
+            if config.pinned.len() != before_pinned {
+                changed = true;
+            }
+
+            let before_unpinned = config.unpinned_keys.len();
+            config.unpinned_keys.retain(|u| !u.eq_ignore_ascii_case(key));
+            if config.unpinned_keys.len() != before_unpinned {
+                changed = true;
+            }
+        }
+    }
+
+    changed
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DockConfig {
@@ -579,5 +620,39 @@ dwell_ms = 9999
         assert!(!cfg.behavior.auto_hide);
         assert_eq!(cfg.hot_corners.top_right, CornerAction::None);
         assert_eq!(cfg.window_animation.duration_ms, 210);
+    }
+
+    #[test]
+    fn reconcile_windows_pin_diff_handles_add_remove_repin_and_custom_pins() {
+        let mut cfg = DockConfig {
+            pinned: vec![
+                PinnedApp {
+                    name: "Edge".into(),
+                    target: r"C:\Program Files\Edge\msedge.exe".into(),
+                    args: None,
+                    icon: None,
+                },
+                PinnedApp {
+                    name: "CustomTool".into(),
+                    target: r"C:\Tools\custom.exe".into(),
+                    args: None,
+                    icon: None,
+                },
+            ],
+            unpinned_keys: vec!["notepad.exe".into(), "calc.exe".into()],
+            ..Default::default()
+        };
+
+        // No-op diff returns false.
+        let prev = vec!["msedge.exe".into(), "calc.exe".into()];
+        assert!(!reconcile_windows_pin_diff(&mut cfg, &prev, &prev));
+
+        // Newly pinned notepad.exe clears unpinned_keys; removed msedge.exe removes legacy copy;
+        // removed calc.exe clears stale unpinned entry; custom.exe stays untouched.
+        let next = vec!["notepad.exe".into()];
+        assert!(reconcile_windows_pin_diff(&mut cfg, &prev, &next));
+        assert!(cfg.unpinned_keys.is_empty());
+        assert_eq!(cfg.pinned.len(), 1);
+        assert_eq!(cfg.pinned[0].name, "CustomTool");
     }
 }

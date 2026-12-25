@@ -11,6 +11,7 @@ pub use config::{
     AnimationConfig, AppearanceConfig, BehaviorConfig, CornerAction, DockConfig, HotCornersConfig,
     IconStyle, MenuBarConfig, NotificationConfig, PinnedApp, PreviewConfig, SpotlightConfig,
     ThemeMode, WidgetConfig, WindowAnimationConfig, merge_pinned_apps,
+    reconcile_windows_pin_diff,
 };
 pub use layout::{DockItemKind, DockLayoutFrame, ItemLayout, RectF, TooltipLayout};
 pub use model::{

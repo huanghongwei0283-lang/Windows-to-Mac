@@ -1,8 +1,20 @@
-# SilkDock v0.5 (`Windows-to-Mac`)
+# SilkDock v0.6 (`Windows-to-Mac`)
 
 基于 **Rust + Win32 + `Windows.UI.Composition` + Direct2D 1.1** 的轻量级 Windows 11 macOS 风格桌面套件。
 
 全部显示器与浮窗（多屏底栏 Dock、多屏顶部菜单栏、Apple 风格桌面图标层、控制中心、实时缩略图预览、零拷贝 GPU DWM 窗口过渡动画层、Spotlight 搜索、桌面时钟日历组件）共享**同一个 `GraphicsCore` GPU 实例与图标缓存**，无 WebView / 无浏览器内核 / 无 GC，静止时阻塞于消息队列保持极低内存占用与近乎 **0% CPU**。
+
+## v0.6.0 重点修复与升级
+
+1. **打通 Windows 11 任务栏固定应用 ↔ SilkDock 实时联动**：
+   - 新增后台 [`TaskbarPinWatcher`](crates/dock-win/src/win_util.rs)，同时监听 `User Pinned\TaskBar` 目录与注册表 `HKCU\...\Explorer\Taskband`（`Favorites` / `FavoritesChanges`），配合 `2.5s` 轻量指纹兜底，在 Windows 中固定、取消固定或拖动排序后约 `0.2s` 内自动同步至 Dock。
+   - 使用差异同步（`reconcile_windows_pin_diff`）：新固定应用自动清除旧 `unpinned_keys` 记录并立刻上栏；取消固定同步清理旧快照，同时保留你在 Dock 单独自定义的固定项。托盘右键菜单新增「**立即同步 Windows 任务栏固定应用**」可一键刷新并重载图标缓存。
+2. **彻底修复点击 Dock 应用时右下角误弹系统托盘溢出浮窗**：
+   - 修复 Windows 11 UIA 按钮匹配中误把任意 `SystemTrayIcon` 图标当作展开箭头（`^`）的 Bug，改为严格匹配溢出箭头控件，并在后台唤起时通过 `SilentOverflowCloakGuard` 保持溢出浮窗 `alpha=0` 并在退出时自动隐藏。
+   - 普通 Dock / 桌面 / Spotlight 点击不再无条件触发系统托盘扫描或 `Win+B + Space`，仅控制中心后台面板、消息提醒及需防多开的 IM 应用（微信 / 企微 / QQ / TIM）才允许静默唤起托盘图标。
+3. **优化未适配小图标（如 Avantage）的显示比例与清晰度**：
+   - 自动识别 Windows Shell 256×256 灰框白底包裹的旧版小图标（中间留白大、主体 ≤ 48%），依次尝试直接读取原始资源的 `PrivateExtractIconsW(64×64)`、`IShellItemImageFactory(48)`、`SHIL_EXTRALARGE` 以及自动去框裁切，告别白框里只剩一个小点。
+   - 收紧透明留白裁剪阈值（`0.78 → 0.86`）并将 Dock / 桌面 Squircle 非满铺图标内边距从 `11%` 优化至 `7.5%`（图标占比提升至 `85%`）。
 
 ## v0.5.0 重点修复与升级
 

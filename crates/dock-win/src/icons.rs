@@ -19,7 +19,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetIconInfo, HICON, ICON_BIG,
-    ICON_SMALL2, ICONINFO, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
+    ICON_SMALL2, ICONINFO, PrivateExtractIconsW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -169,8 +169,23 @@ fn create_d2d_bitmap(ctx: &ID2D1DeviceContext, pixels: &IconPixels) -> Option<ID
 fn extract_best_icon_pixels(exe_path: &str, fallback_hwnd: Option<usize>) -> Option<IconPixels> {
     if !exe_path.is_empty() && Path::new(exe_path).exists() {
         // 1. Prefer Windows 11 modern IShellItemImageFactory (256x256 crisp alpha icons).
-        if let Some(pixels) = extract_shell_item_factory_icon(exe_path) {
-            return Some(trim_transparent_padding(crop_legacy_jumbo_padding(pixels)));
+        if let Some(raw) = extract_shell_item_factory_icon(exe_path, 256) {
+            let pixels = trim_transparent_padding(crop_legacy_jumbo_padding(raw));
+            if is_shell_legacy_framed_icon(&pixels) {
+                if let Some(priv_px) = extract_private_icon(exe_path) {
+                    return Some(trim_transparent_padding(priv_px));
+                }
+                if let Some(px48) = extract_shell_item_factory_icon(exe_path, 48) {
+                    return Some(trim_transparent_padding(px48));
+                }
+                if let Some(icon) = extract_shell_icon_extralarge(exe_path)
+                    && let Some(xl_px) = hicon_to_premultiplied_bgra(icon.0)
+                {
+                    return Some(trim_transparent_padding(xl_px));
+                }
+                return Some(trim_transparent_padding(strip_legacy_shell_frame(pixels)));
+            }
+            return Some(pixels);
         }
         // 2. Fallback to SHGetImageList (SHIL_JUMBO / SHIL_EXTRALARGE).
         if let Some(icon) = extract_shell_icon(exe_path)
@@ -193,13 +208,19 @@ fn extract_best_icon_pixels(exe_path: &str, fallback_hwnd: Option<usize>) -> Opt
     None
 }
 
-fn extract_shell_item_factory_icon(path: &str) -> Option<IconPixels> {
+fn extract_shell_item_factory_icon(path: &str, size_px: i32) -> Option<IconPixels> {
     let hpath = HSTRING::from(path);
     let factory: IShellItemImageFactory =
         unsafe { SHCreateItemFromParsingName(PCWSTR(hpath.as_ptr()), None).ok()? };
     let hbmp = unsafe {
         factory
-            .GetImage(SIZE { cx: 256, cy: 256 }, SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY)
+            .GetImage(
+                SIZE {
+                    cx: size_px,
+                    cy: size_px,
+                },
+                SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY,
+            )
             .ok()?
     };
     let guard = OwnedGdiObj(hbmp.into());
@@ -207,6 +228,62 @@ fn extract_shell_item_factory_icon(path: &str) -> Option<IconPixels> {
         return None;
     }
     hbitmap_to_premultiplied_bgra(hbmp)
+}
+
+fn extract_private_icon(path: &str) -> Option<IconPixels> {
+    let lower = path.to_ascii_lowercase();
+    let (source_path, icon_index) = if lower.ends_with(".lnk") {
+        crate::win_util::resolve_lnk_icon_location(Path::new(path))
+            .or_else(|| crate::win_util::resolve_lnk_target(Path::new(path)).map(|(t, _)| (t, 0)))?
+    } else if lower.ends_with(".exe") || lower.ends_with(".ico") || lower.ends_with(".dll") {
+        (path.to_string(), 0)
+    } else {
+        return None;
+    };
+
+    if source_path.is_empty() || !Path::new(&source_path).exists() {
+        return None;
+    }
+    let utf16: Vec<u16> = source_path.encode_utf16().collect();
+    if utf16.is_empty() || utf16.len() >= 260 {
+        return None;
+    }
+    let mut wide = [0u16; 260];
+    wide[..utf16.len()].copy_from_slice(&utf16);
+
+    let mut hicons = [HICON::default(); 1];
+    let extracted = unsafe {
+        PrivateExtractIconsW(&wide, icon_index, 64, 64, Some(&mut hicons), None, 0)
+    };
+    if extracted == 0 || hicons[0].is_invalid() {
+        return None;
+    }
+    let owned = OwnedIcon(hicons[0]);
+    hicon_to_premultiplied_bgra(owned.0)
+}
+
+fn extract_shell_icon_extralarge(path: &str) -> Option<OwnedIcon> {
+    let hpath = HSTRING::from(path);
+    let mut sfi = SHFILEINFOW::default();
+    let res = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(hpath.as_ptr()),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut sfi),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_SYSICONINDEX,
+        )
+    };
+    if res == 0 {
+        return None;
+    }
+    if let Ok(image_list) = unsafe { SHGetImageList::<IImageList>(SHIL_EXTRALARGE) }
+        && let Ok(hicon) = unsafe { image_list.GetIcon(sfi.iIcon, ILD_TRANSPARENT.0) }
+        && !hicon.is_invalid()
+    {
+        return Some(OwnedIcon(hicon));
+    }
+    None
 }
 
 fn extract_shell_icon(path: &str) -> Option<OwnedIcon> {
@@ -577,11 +654,11 @@ fn trim_transparent_padding(pixels: IconPixels) -> IconPixels {
     let bh = max_y - min_y + 1;
     let max_dim = bw.max(bh);
     let canvas_dim = w.max(h);
-    if max_dim as f32 > canvas_dim as f32 * 0.78 {
+    if max_dim as f32 > canvas_dim as f32 * 0.86 {
         return pixels;
     }
 
-    let pad = ((max_dim as f32) * 0.06).round() as u32;
+    let pad = ((max_dim as f32) * 0.05).round() as u32;
     let side = (max_dim + pad * 2).max(16);
     let dst_off_x = (side - bw) / 2;
     let dst_off_y = (side - bh) / 2;
@@ -598,5 +675,274 @@ fn trim_transparent_padding(pixels: IconPixels) -> IconPixels {
         width: side,
         height: side,
         bgra: out,
+    }
+}
+
+fn is_bright_neutral(bgra: [u8; 4]) -> bool {
+    let a = bgra[3];
+    if a < 24 {
+        return false;
+    }
+    let af = a as f32 / 255.0;
+    let bf = (bgra[0] as f32 / 255.0 / af).clamp(0.0, 1.0);
+    let gf = (bgra[1] as f32 / 255.0 / af).clamp(0.0, 1.0);
+    let rf = (bgra[2] as f32 / 255.0 / af).clamp(0.0, 1.0);
+    let max_c = rf.max(gf).max(bf);
+    let min_c = rf.min(gf).min(bf);
+    let sat = if max_c > 0.01 {
+        (max_c - min_c) / max_c
+    } else {
+        0.0
+    };
+    let luma = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
+    luma > 0.80 && sat < 0.14
+}
+
+fn max_channel_diff(a: [u8; 4], b: [u8; 4]) -> u8 {
+    a[0].abs_diff(b[0])
+        .max(a[1].abs_diff(b[1]))
+        .max(a[2].abs_diff(b[2]))
+        .max(a[3].abs_diff(b[3]))
+}
+
+type LegacyMoatBounds = (Option<[u8; 4]>, (u32, u32, u32, u32));
+
+/// Detects Windows Shell's legacy framed icon wrapper (huge empty transparent or bright neutral
+/// moat between `[14%..26%]` / `[74%..86%]` surrounding tiny inner artwork <= 48% of canvas).
+fn detect_legacy_moat_and_bounds(pixels: &IconPixels) -> Option<LegacyMoatBounds> {
+    let w = pixels.width;
+    let h = pixels.height;
+    if w < 96 || h < 96 {
+        return None;
+    }
+
+    let x0 = (w as f32 * 0.14).floor() as u32;
+    let x1 = (w as f32 * 0.26).ceil() as u32;
+    let x2 = (w as f32 * 0.74).floor() as u32;
+    let x3 = (w as f32 * 0.86).ceil().min(w as f32) as u32;
+    let y0 = (h as f32 * 0.14).floor() as u32;
+    let y1 = (h as f32 * 0.26).ceil() as u32;
+    let y2 = (h as f32 * 0.74).floor() as u32;
+    let y3 = (h as f32 * 0.86).ceil().min(h as f32) as u32;
+
+    let mut total_moat: usize = 0;
+    let mut trans_moat: usize = 0;
+    let mut neutral_count: usize = 0;
+    let mut sum_b: u64 = 0;
+    let mut sum_g: u64 = 0;
+    let mut sum_r: u64 = 0;
+    let mut sum_a: u64 = 0;
+
+    for y in y0..y3 {
+        let row = (y * w * 4) as usize;
+        for x in x0..x3 {
+            if x >= x1 && x < x2 && y >= y1 && y < y2 {
+                continue;
+            }
+            let idx = row + (x as usize) * 4;
+            let px = [
+                pixels.bgra[idx],
+                pixels.bgra[idx + 1],
+                pixels.bgra[idx + 2],
+                pixels.bgra[idx + 3],
+            ];
+            total_moat += 1;
+            if px[3] < 24 {
+                trans_moat += 1;
+            } else if is_bright_neutral(px) {
+                neutral_count += 1;
+                sum_b += px[0] as u64;
+                sum_g += px[1] as u64;
+                sum_r += px[2] as u64;
+                sum_a += px[3] as u64;
+            }
+        }
+    }
+
+    if total_moat == 0 {
+        return None;
+    }
+
+    let moat_bg: Option<[u8; 4]> = if trans_moat * 100 >= total_moat * 92 {
+        None
+    } else if neutral_count * 100 >= total_moat * 92 {
+        let avg = [
+            (sum_b / neutral_count as u64) as u8,
+            (sum_g / neutral_count as u64) as u8,
+            (sum_r / neutral_count as u64) as u8,
+            (sum_a / neutral_count as u64) as u8,
+        ];
+        let mut uniform_match: usize = 0;
+        for y in y0..y3 {
+            let row = (y * w * 4) as usize;
+            for x in x0..x3 {
+                if x >= x1 && x < x2 && y >= y1 && y < y2 {
+                    continue;
+                }
+                let idx = row + (x as usize) * 4;
+                let px = [
+                    pixels.bgra[idx],
+                    pixels.bgra[idx + 1],
+                    pixels.bgra[idx + 2],
+                    pixels.bgra[idx + 3],
+                ];
+                if max_channel_diff(px, avg) <= 16 {
+                    uniform_match += 1;
+                }
+            }
+        }
+        if uniform_match * 100 < total_moat * 92 {
+            return None;
+        }
+        Some(avg)
+    } else {
+        return None;
+    };
+
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+
+    for y in y0..y3 {
+        let row = (y * w * 4) as usize;
+        for x in x0..x3 {
+            let idx = row + (x as usize) * 4;
+            let px = [
+                pixels.bgra[idx],
+                pixels.bgra[idx + 1],
+                pixels.bgra[idx + 2],
+                pixels.bgra[idx + 3],
+            ];
+            let is_content = match moat_bg {
+                None => px[3] >= 24,
+                Some(bg) => max_channel_diff(px, bg) > 22,
+            };
+            if is_content {
+                found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+
+    if !found {
+        return None;
+    }
+    let bw = max_x - min_x + 1;
+    let bh = max_y - min_y + 1;
+    if bw <= (w as f32 * 0.48) as u32 && bh <= (h as f32 * 0.48) as u32 {
+        Some((moat_bg, (min_x, min_y, max_x, max_y)))
+    } else {
+        None
+    }
+}
+
+fn is_shell_legacy_framed_icon(pixels: &IconPixels) -> bool {
+    detect_legacy_moat_and_bounds(pixels).is_some()
+}
+
+fn strip_legacy_shell_frame(pixels: IconPixels) -> IconPixels {
+    let Some((moat_bg, (min_x, min_y, max_x, max_y))) = detect_legacy_moat_and_bounds(&pixels)
+    else {
+        return pixels;
+    };
+    let bw = max_x - min_x + 1;
+    let bh = max_y - min_y + 1;
+    let max_dim = bw.max(bh);
+    let pad = ((max_dim as f32) * 0.06).round() as u32;
+    let side = (max_dim + pad * 2).max(16);
+    let dst_off_x = (side - bw) / 2;
+    let dst_off_y = (side - bh) / 2;
+
+    let mut out = vec![0u8; (side * side * 4) as usize];
+    for sy in 0..bh {
+        for sx in 0..bw {
+            let src_idx = (((min_y + sy) * pixels.width + (min_x + sx)) * 4) as usize;
+            let px = [
+                pixels.bgra[src_idx],
+                pixels.bgra[src_idx + 1],
+                pixels.bgra[src_idx + 2],
+                pixels.bgra[src_idx + 3],
+            ];
+            let is_bg = match moat_bg {
+                None => px[3] < 24,
+                Some(bg) => max_channel_diff(px, bg) <= 16,
+            };
+            if is_bg {
+                continue;
+            }
+            let dst_idx = (((dst_off_y + sy) * side + (dst_off_x + sx)) * 4) as usize;
+            out[dst_idx..dst_idx + 4].copy_from_slice(&px);
+        }
+    }
+
+    IconPixels {
+        width: side,
+        height: side,
+        bgra: out,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_solid(w: u32, h: u32, bgra: [u8; 4]) -> IconPixels {
+        let mut buf = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            buf.extend_from_slice(&bgra);
+        }
+        IconPixels {
+            width: w,
+            height: h,
+            bgra: buf,
+        }
+    }
+
+    fn set_px(img: &mut IconPixels, x: u32, y: u32, bgra: [u8; 4]) {
+        let idx = ((y * img.width + x) * 4) as usize;
+        img.bgra[idx..idx + 4].copy_from_slice(&bgra);
+    }
+
+    #[test]
+    fn detects_and_strips_legacy_framed_tiny_icon() {
+        let mut img = make_solid(256, 256, [252, 252, 252, 255]);
+        // Draw 1px gray square border around outer 20..236 box.
+        for i in 20..=236 {
+            set_px(&mut img, i, 20, [210, 210, 210, 255]);
+            set_px(&mut img, i, 236, [210, 210, 210, 255]);
+            set_px(&mut img, 20, i, [210, 210, 210, 255]);
+            set_px(&mut img, 236, i, [210, 210, 210, 255]);
+        }
+        // Draw centered 32x32 blue triangle inside 112..144.
+        for dy in 0..32u32 {
+            let half = dy / 2;
+            for dx in (16 - half)..=(16 + half) {
+                set_px(&mut img, 112 + dx, 112 + dy, [240, 120, 30, 255]);
+            }
+        }
+
+        assert!(is_shell_legacy_framed_icon(&img));
+        let stripped = strip_legacy_shell_frame(img);
+        assert!(stripped.width <= 44 && stripped.height <= 44);
+        assert!(stripped.width >= 32 && stripped.height >= 32);
+        // Corner pixel of stripped icon should be transparent (moat removed).
+        assert_eq!(stripped.bgra[3], 0);
+    }
+
+    #[test]
+    fn ignores_modern_full_size_logo_on_white_card() {
+        let mut img = make_solid(256, 256, [255, 255, 255, 255]);
+        // Draw 180x180 blue emblem centered at 38..218.
+        for y in 38..218u32 {
+            for x in 38..218u32 {
+                set_px(&mut img, x, y, [230, 110, 20, 255]);
+            }
+        }
+        assert!(!is_shell_legacy_framed_icon(&img));
     }
 }

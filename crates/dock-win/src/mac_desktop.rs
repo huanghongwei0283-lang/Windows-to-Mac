@@ -1040,7 +1040,7 @@ impl MacDesktopIcons {
                         ctx.FillRoundedRectangle(&rr, &plate);
                     }
                 }
-                let inset = ir.w * 0.11;
+                let inset = ir.w * 0.075;
                 let dest = D2D_RECT_F {
                     left: rect.left + inset,
                     top: rect.top + inset,

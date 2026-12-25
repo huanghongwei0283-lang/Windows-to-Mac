@@ -993,7 +993,7 @@ impl CompositorRenderer {
                         ctx.FillRoundedRectangle(&tile_rr, &plate_brush);
                     }
                 }
-                let inset = ir.w * 0.11;
+                let inset = ir.w * 0.075;
                 let dest = D2D_RECT_F {
                     left: rect.left + inset,
                     top: rect.top + inset,

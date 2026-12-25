@@ -17,6 +17,7 @@ pub const CMD_TOGGLE_AUTO_HIDE: usize = 1002;
 pub const CMD_TOGGLE_MENUBAR: usize = 1006;
 pub const CMD_TOGGLE_DESKTOP_ICONS: usize = 1007;
 pub const CMD_TOGGLE_WIDGET: usize = 1008;
+pub const CMD_SYNC_TASKBAR_PINS: usize = 1009;
 pub const CMD_RELOAD_CONFIG: usize = 1003;
 pub const CMD_OPEN_CONFIG_DIR: usize = 1004;
 pub const CMD_EXIT: usize = 1005;
@@ -57,7 +58,7 @@ impl TrayIcon {
             nid.hIcon = icon;
         }
 
-        let tip: Vec<u16> = "SilkDock v0.5 — macOS 风格桌面套件".encode_utf16().collect();
+        let tip: Vec<u16> = "SilkDock v0.6 — macOS 风格桌面套件".encode_utf16().collect();
         let copy_len = tip.len().min(nid.szTip.len().saturating_sub(1));
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
 
@@ -102,6 +103,12 @@ impl TrayIcon {
                 w!("显示桌面时钟日历组件"),
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_SYNC_TASKBAR_PINS,
+                w!("立即同步 Windows 任务栏固定应用"),
+            );
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,

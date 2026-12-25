@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dock_core::{AppKey, RunningWindowGroup};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
@@ -28,10 +28,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CHILDID_SELF, EnumChildWindows, EnumWindows, FindWindowW, GW_OWNER,
     GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetWindow,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, OBJID_WINDOW,
-    PostMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE,
-    SetForegroundWindow, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, LWA_ALPHA,
+    OBJID_WINDOW, PostMessageW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_ASYNCWINDOWPOS,
+    SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
@@ -325,7 +327,7 @@ pub fn is_process_running_by_exe(exe_name_lower: &str) -> bool {
 pub fn is_multi_instance_risk_im(exe_name_lower: &str) -> bool {
     matches!(
         exe_name_lower,
-        "wechat.exe" | "weixin.exe" | "qq.exe" | "tim.exe"
+        "wechat.exe" | "weixin.exe" | "wxwork.exe" | "qq.exe" | "tim.exe"
     )
 }
 
@@ -356,12 +358,18 @@ struct WindowCandidateCtx {
     safe_restore_best: Option<(HWND, i32)>,
 }
 
-/// Restores a running app cleanly without ever freezing Qt/Electron tray apps:
+/// Restores a running app cleanly without ever freezing Qt/Electron tray apps or popping open
+/// the Windows 11 system tray overflow flyout on normal Dock app clicks:
 /// 1. Priority 1: healthy on-screen visible window -> async foreground activate.
 /// 2. Priority 2: safe non-Qt / non-Electron hidden/minimized window -> async restore + redraw.
-/// 3. Priority 3: tray-hidden Qt/Electron (WeChat 4.x / QQ NT / etc.) -> invoke its real Windows 11
-///    tray icon on a background UIA thread while keeping `Shell_TrayWnd` invisible at alpha=0.
-pub fn activate_running_app_by_exe(exe_name_lower: &str, own_pid: u32) -> bool {
+/// 3. Priority 3: tray-hidden icon invoke ONLY when `allow_tray_invoke` is true (e.g. Control
+///    Center background panel / alert) or for multi-instance-risk IM apps (`WeChat`/`QQ`/etc.).
+pub fn activate_running_app_by_exe(
+    exe_name_lower: &str,
+    own_pid: u32,
+    allow_tray_invoke: bool,
+    fallback_exe_path: Option<&str>,
+) -> bool {
     let pids = collect_pids_by_exe(exe_name_lower);
     if pids.is_empty() {
         return false;
@@ -398,10 +406,15 @@ pub fn activate_running_app_by_exe(exe_name_lower: &str, own_pid: u32) -> bool {
         return true;
     }
 
-    // Matching PID is alive in the tray: wake via real Windows 11 tray icon on a background thread
-    // (never call raw ShowWindow on hidden Qt/Electron tray shells, and never spawn a second copy).
-    spawn_uia_tray_invoke(exe_name_lower.to_string());
-    true
+    if allow_tray_invoke || is_multi_instance_risk_im(exe_name_lower) {
+        let fallback_for_non_im = (!is_multi_instance_risk_im(exe_name_lower))
+            .then(|| fallback_exe_path.unwrap_or("").to_string())
+            .filter(|s| !s.is_empty());
+        spawn_uia_tray_invoke(exe_name_lower.to_string(), fallback_for_non_im);
+        return true;
+    }
+
+    false
 }
 
 unsafe extern "system" fn enum_app_candidate_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -616,50 +629,97 @@ fn try_invoke_matching_button(
     false
 }
 
-fn invoke_overflow_chevron_or_hotkey(uia: &IUIAutomation, tray_hwnd: HWND) {
-    let mut clicked = false;
-    if !tray_hwnd.is_invalid()
-        && let Ok(root) = unsafe { uia.ElementFromHandle(tray_hwnd) }
-        && let Ok(cond) = unsafe { uia.CreateTrueCondition() }
-        && let Ok(arr) = (unsafe { root.FindAll(TreeScope_Descendants, &cond) })
-    {
-        let len = unsafe { arr.Length() }.unwrap_or(0);
-        for i in 0..len {
-            let Ok(elem) = (unsafe { arr.GetElement(i) }) else {
-                continue;
-            };
-            let Ok(ctype) = (unsafe { elem.CurrentControlType() }) else {
-                continue;
-            };
-            if ctype != UIA_ButtonControlTypeId {
-                continue;
+#[derive(Default)]
+struct SilentOverflowCloakGuard {
+    hwnd: Option<HWND>,
+    orig_exstyle: Option<isize>,
+}
+
+impl SilentOverflowCloakGuard {
+    fn cloak_if_needed(&mut self, hwnd: HWND) {
+        if self.hwnd.is_some() || hwnd.is_invalid() {
+            return;
+        }
+        let orig = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as isize;
+        let cloaked = orig | (WS_EX_LAYERED.0 as isize) | (WS_EX_TRANSPARENT.0 as isize);
+        unsafe {
+            if cloaked != orig {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cloaked);
             }
-            let auto_id = unsafe { elem.CurrentAutomationId() }
-                .map(|b| String::from_utf16_lossy(&b))
-                .unwrap_or_default();
-            let name = unsafe { elem.CurrentName() }
-                .map(|b| String::from_utf16_lossy(&b).to_lowercase())
-                .unwrap_or_default();
-            if (auto_id == "SystemTrayIcon"
-                || name.contains("隐藏")
-                || name.contains("hidden")
-                || name.contains("overflow")
-                || name.contains("通知区域"))
-                && let Ok(invoke) = unsafe {
-                    elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        }
+        self.hwnd = Some(hwnd);
+        self.orig_exstyle = Some(orig);
+    }
+}
+
+impl Drop for SilentOverflowCloakGuard {
+    fn drop(&mut self) {
+        if let Some(hwnd) = self.hwnd.take() {
+            if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                unsafe {
+                    let _ = ShowWindowAsync(hwnd, SW_HIDE);
                 }
-                && unsafe { invoke.Invoke() }.is_ok()
-            {
-                clicked = true;
-                break;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            unsafe {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                if let Some(orig) = self.orig_exstyle.take() {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig);
+                }
             }
         }
     }
-    if !clicked {
-        input_sim::open_system_tray_overflow();
-        std::thread::sleep(Duration::from_millis(60));
-        input_sim::send_space_key();
+}
+
+/// Strictly matches ONLY the genuine Windows 11 notification overflow chevron button.
+/// Never matches generic `SystemTrayIcon` buttons (which match every icon on Windows 11).
+fn try_invoke_overflow_chevron_uia(uia: &IUIAutomation, tray_hwnd: HWND) -> bool {
+    if tray_hwnd.is_invalid() {
+        return false;
     }
+    let Ok(root) = (unsafe { uia.ElementFromHandle(tray_hwnd) }) else {
+        return false;
+    };
+    let Ok(cond) = (unsafe { uia.CreateTrueCondition() }) else {
+        return false;
+    };
+    let Ok(arr) = (unsafe { root.FindAll(TreeScope_Descendants, &cond) }) else {
+        return false;
+    };
+    let len = unsafe { arr.Length() }.unwrap_or(0);
+    for i in 0..len {
+        let Ok(elem) = (unsafe { arr.GetElement(i) }) else {
+            continue;
+        };
+        let Ok(ctype) = (unsafe { elem.CurrentControlType() }) else {
+            continue;
+        };
+        if ctype != UIA_ButtonControlTypeId {
+            continue;
+        }
+        let auto_id = unsafe { elem.CurrentAutomationId() }
+            .map(|b| String::from_utf16_lossy(&b))
+            .unwrap_or_default();
+        let name = unsafe { elem.CurrentName() }
+            .map(|b| String::from_utf16_lossy(&b).to_lowercase())
+            .unwrap_or_default();
+        let is_chevron = auto_id.contains("Chevron")
+            || auto_id.contains("Overflow")
+            || name.contains("显示隐藏")
+            || name.contains("隐藏的图标")
+            || name.contains("show hidden")
+            || name.contains("hidden icons");
+        if is_chevron
+            && let Ok(invoke) = unsafe {
+                elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            }
+            && unsafe { invoke.Invoke() }.is_ok()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn find_overflow_window() -> Option<HWND> {
@@ -677,8 +737,9 @@ fn find_overflow_window() -> Option<HWND> {
 }
 
 /// Invokes a tray-hidden app's real Windows 11 notification-area icon on a background thread
-/// while keeping `Shell_TrayWnd` invisible (`alpha=0`), preventing UI freeze and taskbar flashes.
-pub fn spawn_uia_tray_invoke(exe_name_lower: String) {
+/// while keeping both `Shell_TrayWnd` and any overflow flyout invisible (`alpha=0`) and hidden
+/// on exit, so the bottom-right tray popup never appears unexpectedly.
+pub fn spawn_uia_tray_invoke(exe_name_lower: String, fallback_launch_path: Option<String>) {
     if TRAY_WORKER_BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -690,9 +751,12 @@ pub fn spawn_uia_tray_invoke(exe_name_lower: String) {
         let _tray_guard = SilentTrayRevealGuard(revealed);
 
         std::thread::sleep(Duration::from_millis(35));
-        let Ok(uia): windows::core::Result<IUIAutomation> =
-            (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
+        let Some(uia): Option<IUIAutomation> =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()
         else {
+            if let Some(path) = fallback_launch_path {
+                launch_app(&path, None);
+            }
             return;
         };
 
@@ -705,21 +769,47 @@ pub fn spawn_uia_tray_invoke(exe_name_lower: String) {
             return;
         }
 
-        // Step B: Open Windows 11 hidden overflow flyout and invoke the matching icon inside it.
-        invoke_overflow_chevron_or_hotkey(&uia, tray_hwnd);
-        for delay_ms in [120u64, 160u64] {
-            std::thread::sleep(Duration::from_millis(delay_ms));
-            if let Some(overflow) = find_overflow_window()
-                && try_invoke_matching_button(&uia, overflow, &exe_name_lower, &keywords)
-            {
-                std::thread::sleep(Duration::from_millis(80));
-                break;
+        // Step B: Probe existing overflow HWND directly without opening it visually.
+        if let Some(overflow) = find_overflow_window()
+            && try_invoke_matching_button(&uia, overflow, &exe_name_lower, &keywords)
+        {
+            std::thread::sleep(Duration::from_millis(80));
+            return;
+        }
+
+        // Step C: Silently open the genuine overflow chevron while cloaking the overflow window
+        // at alpha=0, invoke the matching button if present, then guarantee it is hidden on exit.
+        let mut invoked = false;
+        {
+            let mut overflow_guard = SilentOverflowCloakGuard::default();
+            if let Some(existing) = find_overflow_window() {
+                overflow_guard.cloak_if_needed(existing);
             }
+            if try_invoke_overflow_chevron_uia(&uia, tray_hwnd) {
+                for delay_ms in [90u64, 140u64] {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    if let Some(overflow) = find_overflow_window() {
+                        overflow_guard.cloak_if_needed(overflow);
+                        if try_invoke_matching_button(&uia, overflow, &exe_name_lower, &keywords) {
+                            std::thread::sleep(Duration::from_millis(80));
+                            invoked = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !invoked
+            && let Some(path) = fallback_launch_path
+        {
+            launch_app(&path, None);
         }
     });
 }
 
 /// Opens Windows 11's floating system tray overflow flyout silently without flashing the taskbar.
+/// Used ONLY when the user explicitly clicks the Control Center "系统托盘" button.
 pub fn spawn_open_system_tray_overflow() {
     if TRAY_WORKER_BUSY.swap(true, Ordering::SeqCst) {
         return;
@@ -733,11 +823,12 @@ pub fn spawn_open_system_tray_overflow() {
 
         std::thread::sleep(Duration::from_millis(35));
         let tray_hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap_or_default();
-        if let Ok(uia) =
-            unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
-        {
-            invoke_overflow_chevron_or_hotkey(&uia, tray_hwnd);
-        } else {
+        let opened_via_uia = unsafe {
+            CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        }
+        .ok()
+        .is_some_and(|uia| try_invoke_overflow_chevron_uia(&uia, tray_hwnd));
+        if !opened_via_uia {
             input_sim::open_system_tray_overflow();
             std::thread::sleep(Duration::from_millis(60));
             input_sim::send_space_key();

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use dock_core::{
     AppKey, BounceMode, CornerAction, DockConfig, DockItemKind, DockModel, DockPalette, PinnedApp,
     RectF, ResolvedTheme, RunningWindowGroup, SpotlightAction, SystemCommand, merge_pinned_apps,
-    parse_unread_count_from_title,
+    parse_unread_count_from_title, reconcile_windows_pin_diff,
 };
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -48,15 +48,16 @@ use crate::taskbar::{
     restore_native_taskbar_always, set_native_taskbar_hidden,
 };
 use crate::tray::{
-    CMD_EXIT, CMD_OPEN_CONFIG_DIR, CMD_OPEN_SPOTLIGHT, CMD_RELOAD_CONFIG, CMD_TOGGLE_AUTO_HIDE,
-    CMD_TOGGLE_DESKTOP_ICONS, CMD_TOGGLE_MENUBAR, CMD_TOGGLE_TASKBAR, CMD_TOGGLE_WIDGET, TrayIcon,
-    TrayMenuState, WM_TRAY_CALLBACK,
+    CMD_EXIT, CMD_OPEN_CONFIG_DIR, CMD_OPEN_SPOTLIGHT, CMD_RELOAD_CONFIG, CMD_SYNC_TASKBAR_PINS,
+    CMD_TOGGLE_AUTO_HIDE, CMD_TOGGLE_DESKTOP_ICONS, CMD_TOGGLE_MENUBAR, CMD_TOGGLE_TASKBAR,
+    CMD_TOGGLE_WIDGET, TrayIcon, TrayMenuState, WM_TRAY_CALLBACK,
 };
 use crate::widgets::DesktopWidget;
 use crate::win_util::{
-    MonitorMetrics, default_config_path, detect_default_pinned_apps, enumerate_all_monitors,
-    is_system_light_theme, monitor_containing_point,
-    read_windows_taskbar_pinned_apps, set_window_click_through,
+    MonitorMetrics, TaskbarPinWatcher, WM_APP_PINNED_CHANGED, default_config_path,
+    detect_default_pinned_apps, enumerate_all_monitors, is_system_light_theme,
+    monitor_containing_point, read_windows_taskbar_pinned_apps, set_window_click_through,
+    taskbar_pin_fingerprint,
 };
 use crate::window_anim::GenieAnimator;
 use crate::windows_tracker::{
@@ -91,6 +92,7 @@ struct PendingEvents {
     display_dirty: bool,
     theme_dirty: bool,
     devices_dirty: bool,
+    pinned_dirty: bool,
     taskbar_created: bool,
     flashed_hwnds: Vec<usize>,
     left_click: Option<(isize, i32, i32)>,
@@ -221,7 +223,7 @@ pub fn load_or_create_config() -> (DockConfig, PathBuf) {
         pinned: if win_pinned.is_empty() {
             detect_default_pinned_apps()
         } else {
-            win_pinned
+            Vec::new()
         },
         ..Default::default()
     };
@@ -229,21 +231,27 @@ pub fn load_or_create_config() -> (DockConfig, PathBuf) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(toml_text) = cfg.to_toml_string() {
-        let header = "# SilkDock v0.5 配置文件 — 修改后可通过托盘菜单「重新加载配置文件」即时生效\n# 快捷键: Ctrl+Alt+Shift+T 切换原生任务栏 | Alt+Space 打开 Spotlight 搜索\n\n";
+        let header = "# SilkDock v0.6 配置文件 — 修改后可通过托盘菜单「重新加载配置文件」即时生效\n# 快捷键: Ctrl+Alt+Shift+T 切换原生任务栏 | Alt+Space 打开 Spotlight 搜索\n\n";
         let _ = std::fs::write(&path, format!("{header}{toml_text}"));
     }
     (cfg, path)
 }
 
-fn build_effective_config(base: &DockConfig) -> DockConfig {
+fn build_effective_config_with_win(base: &DockConfig, win_pinned: &[PinnedApp]) -> DockConfig {
     let mut effective = base.clone();
-    if base.behavior.sync_windows_pinned {
-        let win_pinned = read_windows_taskbar_pinned_apps();
-        if !win_pinned.is_empty() {
-            effective.pinned = merge_pinned_apps(&win_pinned, &base.pinned, &base.unpinned_keys);
-        }
+    if base.behavior.sync_windows_pinned && !win_pinned.is_empty() {
+        effective.pinned = merge_pinned_apps(win_pinned, &base.pinned, &base.unpinned_keys);
     }
     effective
+}
+
+fn build_effective_config(base: &DockConfig) -> DockConfig {
+    if base.behavior.sync_windows_pinned {
+        let win_pinned = read_windows_taskbar_pinned_apps();
+        build_effective_config_with_win(base, &win_pinned)
+    } else {
+        base.clone()
+    }
 }
 
 fn sync_desktop_icon_mode(config: &DockConfig) {
@@ -332,9 +340,17 @@ pub fn run() -> Result<()> {
     }
 
     let _win_hooks = WindowEventHooks::install(host_hwnd);
+    let _pin_watcher = TaskbarPinWatcher::start(host_hwnd);
     let mut tray = TrayIcon::new(host_hwnd);
 
-    let mut effective_config = build_effective_config(&config);
+    let init_win_pinned = read_windows_taskbar_pinned_apps();
+    let mut last_win_pinned_keys: Vec<String> = init_win_pinned
+        .iter()
+        .map(|p| AppKey::from_target(&p.target).0)
+        .collect();
+    let mut last_pin_fingerprint = taskbar_pin_fingerprint();
+    let mut last_pin_poll = Instant::now();
+    let mut effective_config = build_effective_config_with_win(&config, &init_win_pinned);
 
     // Single shared GPU/Composition/Direct2D/DirectWrite device across ALL monitors & overlays.
     let mut gfx = GraphicsCore::new(None)?;
@@ -445,6 +461,7 @@ pub fn run() -> Result<()> {
                 display_dirty: e.display_dirty,
                 theme_dirty: e.theme_dirty,
                 devices_dirty: e.devices_dirty,
+                pinned_dirty: e.pinned_dirty,
                 taskbar_created: e.taskbar_created,
                 flashed_hwnds: std::mem::take(&mut e.flashed_hwnds),
                 left_click: e.left_click.take(),
@@ -460,6 +477,7 @@ pub fn run() -> Result<()> {
             e.display_dirty = false;
             e.theme_dirty = false;
             e.devices_dirty = false;
+            e.pinned_dirty = false;
             e.taskbar_created = false;
             e.tray_menu_requested = false;
             e.toggle_taskbar_hotkey = false;
@@ -519,6 +537,7 @@ pub fn run() -> Result<()> {
             needs_render = true;
         }
 
+        let mut manual_sync_pins = false;
         if ev.tray_menu_requested {
             let state = TrayMenuState {
                 native_taskbar_hidden: is_native_taskbar_hidden(),
@@ -565,6 +584,10 @@ pub fn run() -> Result<()> {
                         apply_config_to_surfaces(&mut surfaces, &effective_config);
                         save_config_quiet(&config, &config_path);
                     }
+                    CMD_SYNC_TASKBAR_PINS => {
+                        icons.clear();
+                        manual_sync_pins = true;
+                    }
                     CMD_RELOAD_CONFIG => {
                         if let Some((new_base, new_eff)) = reload_config(
                             host_hwnd,
@@ -583,6 +606,12 @@ pub fn run() -> Result<()> {
                         ) {
                             config = new_base;
                             effective_config = new_eff;
+                            last_pin_fingerprint = taskbar_pin_fingerprint();
+                            last_win_pinned_keys = read_windows_taskbar_pinned_apps()
+                                .iter()
+                                .map(|p| AppKey::from_target(&p.target).0)
+                                .collect();
+                            last_pin_poll = now;
                             sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
                         }
                     }
@@ -590,6 +619,32 @@ pub fn run() -> Result<()> {
                     CMD_EXIT => break,
                     _ => {}
                 }
+                needs_render = true;
+            }
+        }
+
+        if config.behavior.sync_windows_pinned
+            && (ev.pinned_dirty
+                || ev.taskbar_created
+                || manual_sync_pins
+                || now.duration_since(last_pin_poll) >= Duration::from_millis(2500))
+        {
+            last_pin_poll = now;
+            let cur_fp = taskbar_pin_fingerprint();
+            if ev.pinned_dirty || manual_sync_pins || cur_fp != last_pin_fingerprint {
+                last_pin_fingerprint = cur_fp;
+                let next_win_pinned = read_windows_taskbar_pinned_apps();
+                let next_win_keys: Vec<String> = next_win_pinned
+                    .iter()
+                    .map(|p| AppKey::from_target(&p.target).0)
+                    .collect();
+                if reconcile_windows_pin_diff(&mut config, &last_win_pinned_keys, &next_win_keys) {
+                    save_config_quiet(&config, &config_path);
+                }
+                last_win_pinned_keys = next_win_keys;
+                effective_config = build_effective_config_with_win(&config, &next_win_pinned);
+                apply_config_to_surfaces(&mut surfaces, &effective_config);
+                sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
                 needs_render = true;
             }
         }
@@ -782,6 +837,7 @@ pub fn run() -> Result<()> {
                                 &target,
                                 args.as_deref(),
                                 own_pid,
+                                false,
                             );
                         } else {
                             activate_or_toggle_group(&hwnds, focused);
@@ -797,6 +853,7 @@ pub fn run() -> Result<()> {
                             &target,
                             args.as_deref(),
                             own_pid,
+                            false,
                         ) {
                             surf.model.trigger_bounce(pos, BounceMode::Launch);
                         } else {
@@ -1154,7 +1211,7 @@ pub fn run() -> Result<()> {
                 }
                 ControlCenterAction::ActivateBackgroundApp { exe_path, exe_name } => {
                     control_center.hide_immediately();
-                    activate_or_safely_launch(&groups, &exe_name, &exe_path, None, own_pid);
+                    activate_or_safely_launch(&groups, &exe_name, &exe_path, None, own_pid, true);
                 }
                 ControlCenterAction::FocusNotification(key) => {
                     control_center.hide_immediately();
@@ -1193,7 +1250,14 @@ pub fn run() -> Result<()> {
                     }
                     let key_lower = AppKey::from_target(&target_path).0;
                     if !is_folder && !key_lower.is_empty() && !key_lower.ends_with(".lnk") {
-                        activate_or_safely_launch(&groups, &key_lower, &path, args.as_deref(), own_pid);
+                        activate_or_safely_launch(
+                            &groups,
+                            &key_lower,
+                            &path,
+                            args.as_deref(),
+                            own_pid,
+                            false,
+                        );
                     } else {
                         launch_app(&path, None);
                     }
@@ -1251,6 +1315,7 @@ pub fn run() -> Result<()> {
                         &target,
                         args.as_deref(),
                         own_pid,
+                        false,
                     );
                 }
                 SpotlightAction::FocusWindow { hwnd: target_raw } => {
@@ -1483,6 +1548,7 @@ fn activate_or_safely_launch(
     exe_path: &str,
     args: Option<&str>,
     own_pid: u32,
+    from_tray_panel: bool,
 ) -> bool {
     if let Some(g) = groups.iter().find(|g| g.key.0 == exe_name_lower) {
         let iconic_tray_im = is_qt_or_electron_tray_app(exe_name_lower)
@@ -1494,12 +1560,18 @@ fn activate_or_safely_launch(
             return true;
         }
     }
-    if !exe_name_lower.is_empty() && activate_running_app_by_exe(exe_name_lower, own_pid) {
+    if !exe_name_lower.is_empty()
+        && activate_running_app_by_exe(
+            exe_name_lower,
+            own_pid,
+            from_tray_panel,
+            (!exe_path.is_empty()).then_some(exe_path),
+        )
+    {
         return true;
     }
     if is_multi_instance_risk_im(exe_name_lower) && is_process_running_by_exe(exe_name_lower) {
         // Avoid spawning a second QQ/WeChat login window when already running in tray.
-        spawn_open_system_tray_overflow();
         return true;
     }
     if !exe_path.is_empty() {
@@ -1645,12 +1717,15 @@ fn focus_alert(
                 return;
             }
         }
-        if activate_running_app_by_exe(&alert.key.0, own_pid) {
+        if activate_running_app_by_exe(
+            &alert.key.0,
+            own_pid,
+            true,
+            (!alert.exe_path.is_empty()).then_some(alert.exe_path.as_str()),
+        ) {
             return;
         }
-        if is_multi_instance_risk_im(&alert.key.0) && is_process_running_by_exe(&alert.key.0) {
-            spawn_open_system_tray_overflow();
-        } else if !alert.exe_path.is_empty() {
+        if !is_multi_instance_risk_im(&alert.key.0) && !alert.exe_path.is_empty() {
             launch_app(&alert.exe_path, None);
         }
     }
@@ -1901,6 +1976,10 @@ unsafe extern "system" fn host_wnd_proc(
     match msg {
         WM_APP_WINDOWS_CHANGED => {
             PENDING_EVENTS.with(|c| c.borrow_mut().windows_dirty = true);
+            LRESULT(0)
+        }
+        WM_APP_PINNED_CHANGED => {
+            PENDING_EVENTS.with(|c| c.borrow_mut().pinned_dirty = true);
             LRESULT(0)
         }
         WM_DEVICECHANGE => {

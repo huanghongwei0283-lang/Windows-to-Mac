@@ -1,25 +1,39 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
+use std::time::UNIX_EPOCH;
 
 use dock_core::PinnedApp;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification,
+    FindFirstChangeNotificationW, FindNextChangeNotification,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
 };
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RegGetValueW,
+    HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, RRF_RT_REG_BINARY,
+    RRF_RT_REG_DWORD, RegCloseKey, RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW,
 };
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongPtrW, MONITORINFOF_PRIMARY, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED,
-    WS_EX_TRANSPARENT,
+    GWL_EXSTYLE, GetWindowLongPtrW, MONITORINFOF_PRIMARY, PostMessageW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+    WM_APP, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, w};
+
+pub const WM_APP_PINNED_CHANGED: u32 = WM_APP + 31;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MonitorMetrics {
@@ -294,17 +308,318 @@ pub fn resolve_lnk_target(lnk_path: &Path) -> Option<(String, Option<String>)> {
     Some((target, args))
 }
 
+fn read_taskband_favorites_changes() -> u32 {
+    let mut data: u32 = 0;
+    let mut size: u32 = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband"),
+            w!("FavoritesChanges"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut data as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    if status.is_ok() { data } else { 0 }
+}
+
+fn expand_env_vars(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let vars: Vec<(String, String)> = std::env::vars().collect();
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '%'
+            && let Some(end_rel) = chars[i + 1..].iter().position(|&c| c == '%')
+        {
+            let name: String = chars[i + 1..i + 1 + end_rel].iter().collect();
+            if !name.is_empty()
+                && let Some((_, val)) = vars.iter().find(|(k, _)| k.eq_ignore_ascii_case(&name))
+            {
+                out.push_str(val);
+                i += end_rel + 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Resolves a `.lnk` shortcut's explicit icon file and resource index via `IShellLinkW::GetIconLocation`.
+pub fn resolve_lnk_icon_location(lnk_path: &Path) -> Option<(String, i32)> {
+    let link: IShellLinkW =
+        unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()? };
+    let persist: IPersistFile = link.cast().ok()?;
+    let lnk_h = HSTRING::from(lnk_path.to_string_lossy().as_ref());
+    unsafe {
+        persist.Load(PCWSTR(lnk_h.as_ptr()), STGM_READ).ok()?;
+    }
+
+    let mut icon_buf = [0u16; 1024];
+    let mut icon_idx: i32 = 0;
+    unsafe {
+        link.GetIconLocation(&mut icon_buf, &mut icon_idx).ok()?;
+    }
+    let raw = from_wide_slice(&icon_buf).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let expanded = expand_env_vars(&raw);
+    if Path::new(&expanded).exists() {
+        Some((expanded, icon_idx))
+    } else {
+        None
+    }
+}
+
+pub fn windows_taskbar_pinned_dir() -> Option<PathBuf> {
+    let appdata = std::env::var("APPDATA").ok()?;
+    if appdata.trim().is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Internet Explorer")
+            .join("Quick Launch")
+            .join("User Pinned")
+            .join("TaskBar"),
+    )
+}
+
+/// Computes a lightweight fingerprint covering Windows 11 taskbar `.lnk` files,
+/// `Favorites` order stream, and `FavoritesChanges` counter.
+pub fn taskbar_pin_fingerprint() -> u64 {
+    let mut hasher = DefaultHasher::new();
+
+    if let Some(dir) = windows_taskbar_pinned_dir()
+        && let Ok(entries) = std::fs::read_dir(&dir)
+    {
+        let mut files: Vec<(String, u64, u64)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_lnk = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+            if !is_lnk {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let (len, mtime) = entry
+                .metadata()
+                .map(|m| {
+                    let secs = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    (m.len(), secs)
+                })
+                .unwrap_or((0, 0));
+            files.push((name, len, mtime));
+        }
+        files.sort();
+        files.hash(&mut hasher);
+    }
+
+    let favorites = read_taskband_favorites();
+    favorites.hash(&mut hasher);
+    read_taskband_favorites_changes().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Watches both `User Pinned\TaskBar` directory and `HKCU\...\Explorer\Taskband` registry key
+/// and posts `WM_APP_PINNED_CHANGED` (debounced 220ms) whenever the user pins, unpins, or reorders.
+pub struct TaskbarPinWatcher {
+    stop_event_raw: isize,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl TaskbarPinWatcher {
+    pub fn start(host_hwnd: HWND) -> Self {
+        let Ok(stop_event) = (unsafe { CreateEventW(None, true, false, PCWSTR::null()) }) else {
+            return Self {
+                stop_event_raw: 0,
+                thread: None,
+            };
+        };
+        let stop_event_raw = stop_event.0 as isize;
+        let host_hwnd_raw = host_hwnd.0 as isize;
+
+        let thread = std::thread::spawn(move || {
+            let stop_h = HANDLE(stop_event_raw as *mut _);
+            let mut dir_handle: Option<HANDLE> = None;
+            if let Some(dir) = windows_taskbar_pinned_dir()
+                && dir.exists()
+            {
+                let dir_h = HSTRING::from(dir.to_string_lossy().as_ref());
+                dir_handle = unsafe {
+                    FindFirstChangeNotificationW(
+                        PCWSTR(dir_h.as_ptr()),
+                        false,
+                        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                    )
+                    .ok()
+                };
+            }
+
+            let mut reg_key = HKEY::default();
+            let mut reg_event: Option<HANDLE> = None;
+            let reg_open_ok = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband"),
+                    None,
+                    KEY_NOTIFY,
+                    &mut reg_key,
+                )
+            }
+            .is_ok();
+            if reg_open_ok
+                && let Ok(ev) = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
+            {
+                let armed = unsafe {
+                    RegNotifyChangeKeyValue(
+                        reg_key,
+                        false,
+                        REG_NOTIFY_CHANGE_LAST_SET,
+                        Some(ev),
+                        true,
+                    )
+                }
+                .is_ok();
+                if armed {
+                    reg_event = Some(ev);
+                } else {
+                    unsafe {
+                        let _ = CloseHandle(ev);
+                    }
+                }
+            }
+
+            loop {
+                let mut handles = Vec::with_capacity(3);
+                handles.push(stop_h);
+                let dir_idx = dir_handle.map(|h| {
+                    let idx = handles.len();
+                    handles.push(h);
+                    idx
+                });
+                let reg_idx = reg_event.map(|h| {
+                    let idx = handles.len();
+                    handles.push(h);
+                    idx
+                });
+
+                let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                if wait == WAIT_OBJECT_0 {
+                    break;
+                }
+                let signaled = (wait.0.wrapping_sub(WAIT_OBJECT_0.0)) as usize;
+                if Some(signaled) == dir_idx
+                    && let Some(dh) = dir_handle
+                {
+                    if unsafe { FindNextChangeNotification(dh) }.is_err() {
+                        unsafe {
+                            let _ = FindCloseChangeNotification(dh);
+                        }
+                        dir_handle = None;
+                    }
+                } else if Some(signaled) == reg_idx
+                    && let Some(re) = reg_event
+                {
+                    let rearmed = unsafe {
+                        RegNotifyChangeKeyValue(
+                            reg_key,
+                            false,
+                            REG_NOTIFY_CHANGE_LAST_SET,
+                            Some(re),
+                            true,
+                        )
+                    }
+                    .is_ok();
+                    if !rearmed {
+                        unsafe {
+                            let _ = CloseHandle(re);
+                        }
+                        reg_event = None;
+                    }
+                } else {
+                    break;
+                }
+
+                // Debounce bursty Explorer file/registry updates; exit immediately if stopped.
+                if unsafe { WaitForMultipleObjects(&[stop_h], false, 220) } == WAIT_OBJECT_0 {
+                    break;
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(host_hwnd_raw as *mut _)),
+                        WM_APP_PINNED_CHANGED,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+
+            if let Some(dh) = dir_handle {
+                unsafe {
+                    let _ = FindCloseChangeNotification(dh);
+                }
+            }
+            if let Some(re) = reg_event {
+                unsafe {
+                    let _ = CloseHandle(re);
+                }
+            }
+            if reg_open_ok && !reg_key.is_invalid() {
+                unsafe {
+                    let _ = RegCloseKey(reg_key);
+                }
+            }
+        });
+
+        Self {
+            stop_event_raw,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for TaskbarPinWatcher {
+    fn drop(&mut self) {
+        if self.stop_event_raw != 0 {
+            let stop_h = HANDLE(self.stop_event_raw as *mut _);
+            unsafe {
+                let _ = SetEvent(stop_h);
+            }
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+            unsafe {
+                let _ = CloseHandle(stop_h);
+            }
+        }
+    }
+}
+
 /// Reads apps pinned to the user's Windows 11 taskbar in exact left-to-right order.
 pub fn read_windows_taskbar_pinned_apps() -> Vec<PinnedApp> {
-    let Ok(appdata) = std::env::var("APPDATA") else {
+    let Some(taskbar_dir) = windows_taskbar_pinned_dir() else {
         return Vec::new();
     };
-    let taskbar_dir = PathBuf::from(appdata)
-        .join("Microsoft")
-        .join("Internet Explorer")
-        .join("Quick Launch")
-        .join("User Pinned")
-        .join("TaskBar");
     let Ok(entries) = std::fs::read_dir(&taskbar_dir) else {
         return Vec::new();
     };
