@@ -109,6 +109,7 @@ pub struct BehaviorConfig {
     pub expand_work_area: bool,
     pub maximized_dock_opacity: f32,
     pub disable_os_window_anim: bool,
+    pub sync_windows_pinned: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -124,7 +125,8 @@ impl Default for BehaviorConfig {
             restore_desktop_icons_on_exit: true,
             expand_work_area: true,
             maximized_dock_opacity: 0.16,
-            disable_os_window_anim: true,
+            disable_os_window_anim: false,
+            sync_windows_pinned: true,
         }
     }
 }
@@ -200,7 +202,7 @@ impl Default for WindowAnimationConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            duration_ms: 300,
+            duration_ms: 260,
         }
     }
 }
@@ -254,6 +256,7 @@ pub struct WidgetConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<f32>,
     pub hide_desktop_icons: bool,
+    pub apple_desktop_icons: bool,
 }
 
 impl Default for WidgetConfig {
@@ -263,6 +266,7 @@ impl Default for WidgetConfig {
             x: None,
             y: None,
             hide_desktop_icons: false,
+            apple_desktop_icons: true,
         }
     }
 }
@@ -275,6 +279,31 @@ pub struct PinnedApp {
     pub args: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+}
+
+/// Merges Windows 11 taskbar pinned apps (first, in taskbar order) with user
+/// config pinned apps while deduplicating by normalized executable/shortcut key
+/// and excluding any keys listed in `unpinned_keys`.
+pub fn merge_pinned_apps(
+    win_pinned: &[PinnedApp],
+    config_pinned: &[PinnedApp],
+    unpinned_keys: &[String],
+) -> Vec<PinnedApp> {
+    let norm_key = |target: &str| crate::model::AppKey::from_target(target).0;
+    let is_unpinned = |k: &str| unpinned_keys.iter().any(|u| u.eq_ignore_ascii_case(k));
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<PinnedApp> = Vec::with_capacity(win_pinned.len() + config_pinned.len());
+
+    for app in win_pinned.iter().chain(config_pinned.iter()) {
+        let key = norm_key(&app.target);
+        if key.is_empty() || is_unpinned(&key) || seen.iter().any(|s| s == &key) {
+            continue;
+        }
+        seen.push(key);
+        out.push(app.clone());
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -290,6 +319,8 @@ pub struct DockConfig {
     pub spotlight: SpotlightConfig,
     pub hot_corners: HotCornersConfig,
     pub widgets: WidgetConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpinned_keys: Vec<String>,
     pub pinned: Vec<PinnedApp>,
 }
 
@@ -438,7 +469,8 @@ target = 'C:\Windows\explorer.exe'
         assert!(cfg.behavior.show_start_button);
         assert!(cfg.behavior.restore_desktop_icons_on_exit);
         assert!(cfg.behavior.expand_work_area);
-        assert!(cfg.behavior.disable_os_window_anim);
+        assert!(!cfg.behavior.disable_os_window_anim);
+        assert!(cfg.behavior.sync_windows_pinned);
         assert!(cfg.appearance.apple_builtin_icons);
         assert!(cfg.menubar.enabled);
         assert!(cfg.menubar.show_control_center);
@@ -450,6 +482,51 @@ target = 'C:\Windows\explorer.exe'
         assert!(cfg.spotlight.enabled);
         assert!(cfg.hot_corners.enabled);
         assert!(cfg.widgets.enabled);
+        assert!(cfg.widgets.apple_desktop_icons);
+    }
+
+    #[test]
+    fn merge_pinned_apps_preserves_windows_order_deduplicates_and_respects_unpinned() {
+        let win = vec![
+            PinnedApp {
+                name: "Antigravity".into(),
+                target: r"C:\Users\u\AppData\Local\Programs\Antigravity\Antigravity.exe".into(),
+                args: None,
+                icon: None,
+            },
+            PinnedApp {
+                name: "Explorer".into(),
+                target: r"C:\Windows\explorer.exe".into(),
+                args: None,
+                icon: None,
+            },
+            PinnedApp {
+                name: "Chrome".into(),
+                target: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+                args: None,
+                icon: None,
+            },
+        ];
+        let cfg = vec![
+            PinnedApp {
+                name: "Explorer Dup".into(),
+                target: r"C:\Windows\explorer.exe".into(),
+                args: None,
+                icon: None,
+            },
+            PinnedApp {
+                name: "Terminal".into(),
+                target: "wt.exe".into(),
+                args: None,
+                icon: None,
+            },
+        ];
+        let unpinned = vec!["chrome.exe".to_string()];
+        let merged = merge_pinned_apps(&win, &cfg, &unpinned);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].name, "Antigravity");
+        assert_eq!(merged[1].name, "Explorer");
+        assert_eq!(merged[2].name, "Terminal");
     }
 
     #[test]

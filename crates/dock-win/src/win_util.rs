@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use dock_core::PinnedApp;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
@@ -6,16 +6,20 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
+};
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
+    HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RegGetValueW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, MONITORINFOF_PRIMARY, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED,
     WS_EX_TRANSPARENT,
 };
-use windows::core::{BOOL, w};
+use windows::core::{BOOL, HSTRING, Interface, PCWSTR, w};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MonitorMetrics {
@@ -175,7 +179,7 @@ pub fn is_system_light_theme() -> bool {
     true
 }
 
-fn read_personalize_dword(value_name: windows::core::PCWSTR) -> Option<u32> {
+fn read_personalize_dword(value_name: PCWSTR) -> Option<u32> {
     let mut data: u32 = 0;
     let mut size: u32 = size_of::<u32>() as u32;
     let status = unsafe {
@@ -190,6 +194,186 @@ fn read_personalize_dword(value_name: windows::core::PCWSTR) -> Option<u32> {
         )
     };
     if status.is_ok() { Some(data) } else { None }
+}
+
+fn read_taskband_favorites() -> Vec<u8> {
+    let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband");
+    let value = w!("Favorites");
+    let mut size: u32 = 0;
+    let probe = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            value,
+            RRF_RT_REG_BINARY,
+            None,
+            None,
+            Some(&mut size),
+        )
+    };
+    if probe.is_err() || size == 0 || size > 4 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; size as usize];
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            value,
+            RRF_RT_REG_BINARY,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if ok.is_ok() {
+        buf.truncate(size as usize);
+        buf
+    } else {
+        Vec::new()
+    }
+}
+
+/// Finds the earliest byte offset of `needle` encoded as UTF-16LE (ASCII case-insensitive).
+fn find_utf16le_offset(haystack: &[u8], needle: &str) -> Option<usize> {
+    let needle_u16: Vec<u16> = needle
+        .encode_utf16()
+        .map(|u| {
+            if u < 128 {
+                (u as u8).to_ascii_lowercase() as u16
+            } else {
+                u
+            }
+        })
+        .collect();
+    let n_len = needle_u16.len();
+    if n_len == 0 || haystack.len() < n_len * 2 {
+        return None;
+    }
+    for offset in 0..=(haystack.len() - n_len * 2) {
+        let mut matched = true;
+        for (i, &want) in needle_u16.iter().enumerate() {
+            let b0 = haystack[offset + i * 2];
+            let b1 = haystack[offset + i * 2 + 1];
+            let mut got = u16::from_le_bytes([b0, b1]);
+            if got < 128 {
+                got = (got as u8).to_ascii_lowercase() as u16;
+            }
+            if got != want {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return Some(offset);
+        }
+    }
+    None
+}
+
+/// Resolves a `.lnk` shortcut via COM `IShellLinkW` into `(target_path, optional_args)`.
+pub fn resolve_lnk_target(lnk_path: &Path) -> Option<(String, Option<String>)> {
+    let link: IShellLinkW =
+        unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()? };
+    let persist: IPersistFile = link.cast().ok()?;
+    let lnk_h = HSTRING::from(lnk_path.to_string_lossy().as_ref());
+    unsafe {
+        persist.Load(PCWSTR(lnk_h.as_ptr()), STGM_READ).ok()?;
+    }
+
+    let mut path_buf = [0u16; 1024];
+    let got_path = unsafe { link.GetPath(&mut path_buf, std::ptr::null_mut(), 0) }.is_ok();
+    let target = if got_path {
+        from_wide_slice(&path_buf).trim().to_string()
+    } else {
+        String::new()
+    };
+    if target.is_empty() {
+        return None;
+    }
+
+    let mut args_buf = [0u16; 1024];
+    let args = if unsafe { link.GetArguments(&mut args_buf) }.is_ok() {
+        let s = from_wide_slice(&args_buf).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    } else {
+        None
+    };
+
+    Some((target, args))
+}
+
+/// Reads apps pinned to the user's Windows 11 taskbar in exact left-to-right order.
+pub fn read_windows_taskbar_pinned_apps() -> Vec<PinnedApp> {
+    let Ok(appdata) = std::env::var("APPDATA") else {
+        return Vec::new();
+    };
+    let taskbar_dir = PathBuf::from(appdata)
+        .join("Microsoft")
+        .join("Internet Explorer")
+        .join("Quick Launch")
+        .join("User Pinned")
+        .join("TaskBar");
+    let Ok(entries) = std::fs::read_dir(&taskbar_dir) else {
+        return Vec::new();
+    };
+
+    let favorites = read_taskband_favorites();
+    let mut lnks: Vec<(usize, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_lnk = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+        if !is_lnk {
+            continue;
+        }
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        let order = find_utf16le_offset(&favorites, &file_name).unwrap_or(usize::MAX);
+        lnks.push((order, file_name.to_ascii_lowercase(), path));
+    }
+
+    lnks.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut result = Vec::with_capacity(lnks.len());
+    for (_, _, lnk_path) in lnks {
+        let name = lnk_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("App")
+            .to_string();
+        let lnk_str = lnk_path.to_string_lossy().to_string();
+
+        if let Some((target_path, args)) = resolve_lnk_target(&lnk_path)
+            && Path::new(&target_path).exists()
+        {
+            let is_updater = target_path.to_ascii_lowercase().ends_with("update.exe");
+            let icon = if is_updater && args.is_some() {
+                Some(lnk_str)
+            } else {
+                None
+            };
+            result.push(PinnedApp {
+                name,
+                target: target_path,
+                args,
+                icon,
+            });
+        } else {
+            // UWP / MSIX pinned shortcut: launch and load icon directly via `.lnk`.
+            result.push(PinnedApp {
+                name,
+                target: lnk_str,
+                args: None,
+                icon: None,
+            });
+        }
+    }
+    result
 }
 
 pub fn default_config_path() -> PathBuf {

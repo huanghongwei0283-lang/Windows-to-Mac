@@ -19,10 +19,9 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowTextLengthW,
-    GetWindowTextW, HWND_TOPMOST, PostMessageW, RegisterClassW, SW_HIDE,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WM_CLOSE, WM_LBUTTONDOWN,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    GetWindowTextW, HWND_TOPMOST, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, Result, w};
 use windows_numerics::Vector2;
@@ -41,7 +40,7 @@ const MAX_CARDS: usize = 6;
 
 pub enum PreviewAction {
     ActivateWindow { hwnd: usize, anchor_rect: RectF },
-    ClosedWindow,
+    CloseWindow { hwnd: usize },
 }
 
 struct ThumbCard {
@@ -260,16 +259,9 @@ impl WindowPreviewPopup {
             if let Some(idx) = self.cards.iter().position(|c| c.card_rect.contains(lx, ly)) {
                 let card = &self.cards[idx];
                 if card.close_rect.contains(lx, ly) {
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(card.src_hwnd as *mut _)),
-                            WM_CLOSE,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
+                    let target = card.src_hwnd;
                     self.hide_immediately();
-                    return (false, Some(PreviewAction::ClosedWindow));
+                    return (false, Some(PreviewAction::CloseWindow { hwnd: target }));
                 } else {
                     let target = card.src_hwnd;
                     let anchor = self.anchor_icon_rect;

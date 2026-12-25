@@ -2,13 +2,14 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use dock_core::{DockPalette, RectF};
-use windows::Win32::Foundation::{HINSTANCE, HWND, RECT};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_PROPERTIES1, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT, ID2D1Bitmap1,
-    ID2D1DeviceContext,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_PROPERTIES1, D2D1_ELLIPSE,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -18,26 +19,28 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowPlacement, GetWindowRect,
-    HWND_TOPMOST, RegisterClassW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SWP_NOACTIVATE,
-    SetForegroundWindow, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    HWND_TOPMOST, PostMessageW, RegisterClassW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA,
+    SWP_NOACTIVATE, SetForegroundWindow, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_CLOSE,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Result, w};
+use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::compositor::make_brush;
+use crate::compositor::{make_brush, make_vertical_gradient};
 use crate::graphics::{GraphicsCore, OverlaySurface};
 use crate::win_util::MonitorMetrics;
 
-const GENIE_SLICES: usize = 24;
-const MAX_SNAPSHOTS: usize = 6;
-const MAX_SNAP_WIDTH: i32 = 720;
+const GENIE_SLICES: usize = 48;
+const MAX_SNAPSHOTS: usize = 8;
+const CROSSFADE_SECS: f32 = 0.065;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GenieDirection {
     Minimize,
     Restore,
-    OpenZoom,
+    CloseFade,
+    IconLaunchBurst,
 }
 
 struct SnapshotEntry {
@@ -55,13 +58,17 @@ struct ActiveGenie {
     bitmap: Option<ID2D1Bitmap1>,
     bmp_w: u32,
     bmp_h: u32,
+    is_folder: bool,
+    is_full_bleed: bool,
     started_at: Instant,
     duration_s: f32,
+    restored_shown_at: Option<Instant>,
 }
 
 pub struct GenieAnimator {
     hwnd: HWND,
     surface: OverlaySurface,
+    d2d_factory: ID2D1Factory1,
     monitor: MonitorMetrics,
     snapshots: HashMap<usize, SnapshotEntry>,
     tick: u64,
@@ -119,6 +126,7 @@ impl GenieAnimator {
         Ok(Self {
             hwnd,
             surface,
+            d2d_factory: core.d2d_factory.clone(),
             monitor,
             snapshots: HashMap::new(),
             tick: 0,
@@ -183,7 +191,7 @@ impl GenieAnimator {
         target_hwnd: usize,
         icon_screen_rect: RectF,
         duration_ms: u32,
-        now: Instant,
+        palette: &DockPalette,
     ) {
         let hwnd = HWND(target_hwnd as *mut _);
         let mut rect = RECT::default();
@@ -193,47 +201,17 @@ impl GenieAnimator {
             }
             return;
         }
-        self.start_minimize_from_rect(
-            monitor,
-            target_hwnd,
-            rect,
-            icon_screen_rect,
-            false,
-            duration_ms,
-            now,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn start_minimize_from_rect(
-        &mut self,
-        monitor: MonitorMetrics,
-        target_hwnd: usize,
-        cached_rect: RECT,
-        icon_screen_rect: RectF,
-        already_minimized: bool,
-        duration_ms: u32,
-        now: Instant,
-    ) {
         self.ensure_monitor(monitor);
-        let hwnd = HWND(target_hwnd as *mut _);
         let s = self.monitor.scale;
         let win_rect = RectF::new(
-            (cached_rect.left - self.monitor.left) as f32 / s,
-            (cached_rect.top - self.monitor.top) as f32 / s,
-            (cached_rect.right - cached_rect.left).max(60) as f32 / s,
-            (cached_rect.bottom - cached_rect.top).max(60) as f32 / s,
+            (rect.left - self.monitor.left) as f32 / s,
+            (rect.top - self.monitor.top) as f32 / s,
+            (rect.right - rect.left).max(60) as f32 / s,
+            (rect.bottom - rect.top).max(60) as f32 / s,
         );
 
-        let snap = if already_minimized {
-            self.snapshots
-                .get(&target_hwnd)
-                .and_then(|e| e.bitmap.clone().map(|b| (b, e.width, e.height)))
-                .or_else(|| capture_window_snapshot(self.surface.d2d(), hwnd, cached_rect))
-        } else {
-            capture_window_snapshot(self.surface.d2d(), hwnd, cached_rect)
-        };
-        let (bitmap, bmp_w, bmp_h) = match snap {
+        // Capture snapshot FIRST before starting the timer so Frame 0 never jumps ahead.
+        let (bitmap, bmp_w, bmp_h) = match capture_window_snapshot(self.surface.d2d(), hwnd, rect) {
             Some((b, w, h)) => {
                 self.store_snapshot(target_hwnd, Some(b.clone()), w, h);
                 (Some(b), w, h)
@@ -241,10 +219,27 @@ impl GenieAnimator {
             None => (None, 1, 1),
         };
 
+        let anim = ActiveGenie {
+            hwnd: target_hwnd,
+            direction: GenieDirection::Minimize,
+            win_rect,
+            icon_rect: icon_screen_rect,
+            bitmap,
+            bmp_w,
+            bmp_h,
+            is_folder: false,
+            is_full_bleed: true,
+            started_at: Instant::now(),
+            duration_s: (duration_ms as f32 / 1000.0).clamp(0.16, 0.55),
+            restored_shown_at: None,
+        };
+
+        // Pre-present Frame 0 BEFORE hiding the real window so there is zero blank flash.
+        self.surface.begin_draw();
+        draw_genie_warp(self.surface.d2d(), &anim, 0.0, 1.0, palette);
+        let _ = self.surface.end_draw_and_present();
+
         unsafe {
-            if !already_minimized {
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
-            }
             let _ = ShowWindow(self.hwnd, SW_SHOWNA);
             let _ = SetWindowPos(
                 self.hwnd,
@@ -255,19 +250,10 @@ impl GenieAnimator {
                 self.monitor.height,
                 SWP_NOACTIVATE,
             );
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
         }
         self.visible = true;
-        self.active = Some(ActiveGenie {
-            hwnd: target_hwnd,
-            direction: GenieDirection::Minimize,
-            win_rect,
-            icon_rect: icon_screen_rect,
-            bitmap,
-            bmp_w,
-            bmp_h,
-            started_at: now,
-            duration_s: (duration_ms as f32 / 1000.0).clamp(0.14, 0.65),
-        });
+        self.active = Some(anim);
     }
 
     pub fn start_restore(
@@ -276,7 +262,7 @@ impl GenieAnimator {
         target_hwnd: usize,
         icon_screen_rect: RectF,
         duration_ms: u32,
-        now: Instant,
+        palette: &DockPalette,
     ) {
         self.ensure_monitor(monitor);
         let hwnd = HWND(target_hwnd as *mut _);
@@ -305,20 +291,7 @@ impl GenieAnimator {
             .map(|e| (e.bitmap.clone(), e.width, e.height))
             .unwrap_or((None, 1, 1));
 
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOWNA);
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                self.monitor.left,
-                self.monitor.top,
-                self.monitor.width,
-                self.monitor.height,
-                SWP_NOACTIVATE,
-            );
-        }
-        self.visible = true;
-        self.active = Some(ActiveGenie {
+        let anim = ActiveGenie {
             hwnd: target_hwnd,
             direction: GenieDirection::Restore,
             win_rect,
@@ -326,29 +299,16 @@ impl GenieAnimator {
             bitmap,
             bmp_w,
             bmp_h,
-            started_at: now,
-            duration_s: (duration_ms as f32 / 1000.0).clamp(0.14, 0.65),
-        });
-    }
+            is_folder: false,
+            is_full_bleed: true,
+            started_at: Instant::now(),
+            duration_s: (duration_ms as f32 / 1000.0).clamp(0.16, 0.55),
+            restored_shown_at: None,
+        };
 
-    /// Silky 220ms macOS Finder zoom-bloom when opening a desktop folder or launching a new window.
-    pub fn start_open_zoom(
-        &mut self,
-        monitor: MonitorMetrics,
-        target_hwnd: usize,
-        origin_screen_rect: RectF,
-        target_win_rect: RECT,
-        duration_ms: u32,
-        now: Instant,
-    ) {
-        self.ensure_monitor(monitor);
-        let s = self.monitor.scale;
-        let win_rect = RectF::new(
-            (target_win_rect.left - self.monitor.left) as f32 / s,
-            (target_win_rect.top - self.monitor.top) as f32 / s,
-            (target_win_rect.right - target_win_rect.left).max(120) as f32 / s,
-            (target_win_rect.bottom - target_win_rect.top).max(90) as f32 / s,
-        );
+        self.surface.begin_draw();
+        draw_genie_warp(self.surface.d2d(), &anim, 1.0, 1.0, palette);
+        let _ = self.surface.end_draw_and_present();
 
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNA);
@@ -363,23 +323,144 @@ impl GenieAnimator {
             );
         }
         self.visible = true;
-        self.active = Some(ActiveGenie {
+        self.active = Some(anim);
+    }
+
+    /// Silky 190ms macOS scale-down fade when closing a window from Preview `×` or Dock menu.
+    pub fn start_close(
+        &mut self,
+        monitor: MonitorMetrics,
+        target_hwnd: usize,
+        palette: &DockPalette,
+    ) {
+        let hwnd = HWND(target_hwnd as *mut _);
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+        self.ensure_monitor(monitor);
+        let s = self.monitor.scale;
+        let win_rect = RectF::new(
+            (rect.left - self.monitor.left) as f32 / s,
+            (rect.top - self.monitor.top) as f32 / s,
+            (rect.right - rect.left).max(60) as f32 / s,
+            (rect.bottom - rect.top).max(60) as f32 / s,
+        );
+        let (bitmap, bmp_w, bmp_h) = match capture_window_snapshot(self.surface.d2d(), hwnd, rect) {
+            Some((b, w, h)) => (Some(b), w, h),
+            None => (None, 1, 1),
+        };
+
+        let anim = ActiveGenie {
             hwnd: target_hwnd,
-            direction: GenieDirection::OpenZoom,
+            direction: GenieDirection::CloseFade,
             win_rect,
-            icon_rect: origin_screen_rect,
-            bitmap: None,
+            icon_rect: win_rect,
+            bitmap,
+            bmp_w,
+            bmp_h,
+            is_folder: false,
+            is_full_bleed: true,
+            started_at: Instant::now(),
+            duration_s: 0.19,
+            restored_shown_at: None,
+        };
+
+        self.surface.begin_draw();
+        draw_close_fade(self.surface.d2d(), &anim, 0.0, palette);
+        let _ = self.surface.end_draw_and_present();
+
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                self.monitor.left,
+                self.monitor.top,
+                self.monitor.width,
+                self.monitor.height,
+                SWP_NOACTIVATE,
+            );
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        self.snapshots.remove(&target_hwnd);
+        self.visible = true;
+        self.active = Some(anim);
+    }
+
+    /// Iconic 260ms macOS Finder desktop-icon open burst zooming out from the clicked icon.
+    pub fn start_icon_launch_burst(
+        &mut self,
+        monitor: MonitorMetrics,
+        icon_screen_rect: RectF,
+        is_folder: bool,
+        bitmap: Option<ID2D1Bitmap1>,
+        is_full_bleed: bool,
+    ) {
+        self.ensure_monitor(monitor);
+        let anim = ActiveGenie {
+            hwnd: 0,
+            direction: GenieDirection::IconLaunchBurst,
+            win_rect: icon_screen_rect,
+            icon_rect: icon_screen_rect,
+            bitmap,
             bmp_w: 1,
             bmp_h: 1,
-            started_at: now,
-            duration_s: (duration_ms as f32 / 1000.0).clamp(0.18, 0.30),
-        });
+            is_folder,
+            is_full_bleed,
+            started_at: Instant::now(),
+            duration_s: 0.26,
+            restored_shown_at: None,
+        };
+
+        self.surface.begin_draw();
+        draw_icon_launch_burst(self.surface.d2d(), &self.d2d_factory, &anim, 0.0);
+        let _ = self.surface.end_draw_and_present();
+
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                self.monitor.left,
+                self.monitor.top,
+                self.monitor.width,
+                self.monitor.height,
+                SWP_NOACTIVATE,
+            );
+        }
+        self.visible = true;
+        self.active = Some(anim);
     }
 
     pub fn tick(&mut self, now: Instant, palette: &DockPalette) -> bool {
-        let Some(ref anim) = self.active else {
+        let Some(ref mut anim) = self.active else {
             return false;
         };
+
+        if let Some(shown_at) = anim.restored_shown_at {
+            // Smooth 65ms crossfade after revealing the live restored window.
+            let fade_t = (now.duration_since(shown_at).as_secs_f32() / CROSSFADE_SECS).clamp(0.0, 1.0);
+            self.surface.begin_draw();
+            draw_genie_warp(self.surface.d2d(), anim, 0.0, 1.0 - fade_t, palette);
+            let _ = self.surface.end_draw_and_present();
+
+            if fade_t >= 1.0 {
+                let finished = self.active.take().unwrap();
+                self.snapshots.remove(&finished.hwnd);
+                if self.visible {
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    }
+                    self.visible = false;
+                }
+                return false;
+            }
+            return true;
+        }
 
         let raw_t =
             (now.duration_since(anim.started_at).as_secs_f32() / anim.duration_s).clamp(0.0, 1.0);
@@ -388,27 +469,31 @@ impl GenieAnimator {
         let ctx = self.surface.d2d();
         match anim.direction {
             GenieDirection::Minimize => {
-                draw_genie_warp(ctx, anim, ease_in_out_cubic(raw_t), palette);
+                draw_genie_warp(ctx, anim, ease_in_out_quart(raw_t), 1.0, palette);
             }
             GenieDirection::Restore => {
-                draw_genie_warp(ctx, anim, 1.0 - ease_out_cubic(raw_t), palette);
+                draw_genie_warp(ctx, anim, 1.0 - ease_out_quint(raw_t), 1.0, palette);
             }
-            GenieDirection::OpenZoom => {
-                draw_open_zoom_bloom(ctx, anim, ease_out_cubic(raw_t), palette);
+            GenieDirection::CloseFade => {
+                draw_close_fade(ctx, anim, ease_out_cubic(raw_t), palette);
+            }
+            GenieDirection::IconLaunchBurst => {
+                draw_icon_launch_burst(ctx, &self.d2d_factory, anim, ease_out_quint(raw_t));
             }
         }
         let _ = self.surface.end_draw_and_present();
 
         if raw_t >= 1.0 {
-            let finished = self.active.take().unwrap();
-            if finished.direction == GenieDirection::Restore {
-                let target = HWND(finished.hwnd as *mut _);
+            if anim.direction == GenieDirection::Restore {
+                let target = HWND(anim.hwnd as *mut _);
                 unsafe {
                     let _ = ShowWindow(target, SW_RESTORE);
                     let _ = SetForegroundWindow(target);
                 }
-                self.snapshots.remove(&finished.hwnd);
+                anim.restored_shown_at = Some(now);
+                return true;
             }
+            self.active = None;
             if self.visible {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -459,52 +544,297 @@ impl Drop for GenieAnimator {
     }
 }
 
-fn draw_open_zoom_bloom(
+fn draw_close_fade(
     ctx: &ID2D1DeviceContext,
     anim: &ActiveGenie,
     eased_t: f32,
     palette: &DockPalette,
 ) {
     let t = eased_t.clamp(0.0, 1.0);
-    let or = anim.icon_rect;
+    let scale = lerp(1.0, 0.90, t);
+    let opacity = (1.0 - t).clamp(0.0, 1.0);
     let wr = anim.win_rect;
+    let cx = wr.center_x();
+    let cy = wr.y + wr.h * 0.5;
+    let w = wr.w * scale;
+    let h = wr.h * scale;
+    let dst = D2D_RECT_F {
+        left: cx - w * 0.5,
+        top: cy - h * 0.5,
+        right: cx + w * 0.5,
+        bottom: cy + h * 0.5,
+    };
 
-    let x = lerp(or.x, wr.x, t);
-    let y = lerp(or.y, wr.y, t);
-    let w = lerp(or.w, wr.w, t);
-    let h = lerp(or.h, wr.h, t);
-    let r = lerp(14.0, 10.0, t);
-
-    // Smooth fade-in then quick crisp dissolve right as it locks onto the opened window.
-    let fade = if t < 0.25 {
-        t / 0.25
+    if let Some(ref bmp) = anim.bitmap {
+        unsafe {
+            ctx.DrawBitmap(
+                bmp,
+                Some(&dst),
+                opacity,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            );
+        }
     } else {
-        (1.0 - (t - 0.25) / 0.75).powf(1.35)
+        let mut col = palette.preview_bg;
+        col[3] = (0.55 * opacity).clamp(0.0, 0.8);
+        if let Ok(br) = make_brush(ctx, col) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: dst,
+                radiusX: 10.0,
+                radiusY: 10.0,
+            };
+            unsafe {
+                ctx.FillRoundedRectangle(&rr, &br);
+            }
+        }
     }
-    .clamp(0.0, 1.0);
+}
 
-    let rr = D2D1_ROUNDED_RECT {
+fn draw_icon_launch_burst(
+    ctx: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    anim: &ActiveGenie,
+    eased_t: f32,
+) {
+    let t = eased_t.clamp(0.0, 1.0);
+    let base = anim.icon_rect;
+    let scale = lerp(1.0, 2.15, t);
+    let alpha = (0.88 * (1.0 - t).powf(1.15)).clamp(0.0, 0.92);
+    let cx = base.center_x();
+    let cy = base.y + base.h * 0.5;
+    let size = base.w.max(base.h) * scale;
+    let ir = RectF::new(cx - size * 0.5, cy - size * 0.5, size, size);
+
+    // Subtle expanding frosted glass halo ring.
+    let ring_r = base.w.max(base.h) * lerp(0.55, 1.38, t);
+    if let Ok(ring_brush) = make_brush(ctx, [1.0, 1.0, 1.0, (0.42 * (1.0 - t)).clamp(0.0, 0.5)]) {
+        let el = D2D1_ELLIPSE {
+            point: Vector2 { x: cx, y: cy },
+            radiusX: ring_r,
+            radiusY: ring_r,
+        };
+        unsafe {
+            ctx.DrawEllipse(&el, &ring_brush, lerp(2.2, 0.8, t), None);
+        }
+    }
+
+    if anim.is_folder {
+        draw_apple_folder_vector(ctx, ir, alpha);
+    } else if let Some(ref bmp) = anim.bitmap {
+        let rect = D2D_RECT_F {
+            left: ir.x,
+            top: ir.y,
+            right: ir.right(),
+            bottom: ir.bottom(),
+        };
+        let radius = size * 0.224;
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: radius,
+            radiusY: radius,
+        };
+        let geom = unsafe { factory.CreateRoundedRectangleGeometry(&rr) }.ok();
+        let pushed = if let Some(ref g) = geom {
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: rect,
+                geometricMask: std::mem::ManuallyDrop::new(Some(g.clone().into())),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            unsafe {
+                ctx.PushLayer(&params, None);
+            }
+            true
+        } else {
+            false
+        };
+        let dest = if anim.is_full_bleed {
+            rect
+        } else {
+            if let Ok(plate) = make_vertical_gradient(
+                ctx,
+                rect.top,
+                rect.bottom,
+                [1.0, 1.0, 1.0, 0.92 * alpha],
+                [0.94, 0.96, 0.98, 0.92 * alpha],
+            ) {
+                unsafe {
+                    ctx.FillRoundedRectangle(&rr, &plate);
+                }
+            }
+            let inset = size * 0.11;
+            D2D_RECT_F {
+                left: rect.left + inset,
+                top: rect.top + inset,
+                right: rect.right - inset,
+                bottom: rect.bottom - inset,
+            }
+        };
+        unsafe {
+            ctx.DrawBitmap(
+                bmp,
+                Some(&dest),
+                alpha,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            );
+        }
+        if pushed {
+            unsafe {
+                ctx.PopLayer();
+            }
+        }
+    } else {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: ir.x,
+                top: ir.y,
+                right: ir.right(),
+                bottom: ir.bottom(),
+            },
+            radiusX: size * 0.224,
+            radiusY: size * 0.224,
+        };
+        if let Ok(card) = make_vertical_gradient(
+            ctx,
+            ir.y,
+            ir.bottom(),
+            [1.0, 1.0, 1.0, 0.92 * alpha],
+            [0.90, 0.93, 0.97, 0.92 * alpha],
+        ) {
+            unsafe {
+                ctx.FillRoundedRectangle(&rr, &card);
+            }
+        }
+    }
+}
+
+/// Shared iconic macOS Sonoma/Sequoia Sky-Blue Aqua Folder renderer.
+pub fn draw_apple_folder_vector(ctx: &ID2D1DeviceContext, ir: RectF, alpha: f32) {
+    let x = ir.x;
+    let y = ir.y + ir.h * 0.12;
+    let w = ir.w;
+    let h = ir.h * 0.78;
+    let r = (w * 0.11).max(4.0);
+
+    // Back tab
+    let tab_w = w * 0.42;
+    let tab_h = h * 0.24;
+    let tab_rr = D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F {
             left: x,
             top: y,
+            right: x + tab_w,
+            bottom: y + tab_h + r,
+        },
+        radiusX: (r * 0.85).max(3.0),
+        radiusY: (r * 0.85).max(3.0),
+    };
+    if let Ok(back_grad) = make_vertical_gradient(
+        ctx,
+        y,
+        y + h * 0.45,
+        [0.20, 0.64, 0.96, alpha],
+        [0.09, 0.49, 0.88, alpha],
+    ) {
+        unsafe {
+            ctx.FillRoundedRectangle(&tab_rr, &back_grad);
+        }
+    }
+
+    // Back body shoulder
+    let back_body = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: x,
+            top: y + h * 0.10,
             right: x + w,
             bottom: y + h,
         },
         radiusX: r,
         radiusY: r,
     };
-
-    let mut fill = palette.preview_bg;
-    fill[3] = (0.42 * fade).clamp(0.0, 0.55);
-    if let Ok(br) = make_brush(ctx, fill) {
+    if let Ok(back_grad) = make_vertical_gradient(
+        ctx,
+        y + h * 0.10,
+        y + h,
+        [0.22, 0.66, 0.97, alpha],
+        [0.09, 0.47, 0.86, alpha],
+    ) {
         unsafe {
-            ctx.FillRoundedRectangle(&rr, &br);
+            ctx.FillRoundedRectangle(&back_body, &back_grad);
         }
     }
 
-    if let Ok(rim) = make_brush(ctx, [1.0, 1.0, 1.0, (0.72 * fade).clamp(0.0, 0.85)]) {
+    // Subtle paper sheet peeking inside the folder lip
+    let sheet_rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: x + w * 0.06,
+            top: y + h * 0.16,
+            right: x + w * 0.94,
+            bottom: y + h * 0.34,
+        },
+        radiusX: 2.5,
+        radiusY: 2.5,
+    };
+    if let Ok(sheet) = make_brush(ctx, [0.95, 0.98, 1.0, 0.82 * alpha]) {
         unsafe {
-            ctx.DrawRoundedRectangle(&rr, &rim, lerp(2.0, 1.1, t), None);
+            ctx.FillRoundedRectangle(&sheet_rr, &sheet);
+        }
+    }
+
+    // Front luminous Aqua flap
+    let front_top = y + h * 0.21;
+    let front_rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: x,
+            top: front_top,
+            right: x + w,
+            bottom: y + h,
+        },
+        radiusX: r,
+        radiusY: r,
+    };
+    if let Ok(front_grad) = make_vertical_gradient(
+        ctx,
+        front_top,
+        y + h,
+        [0.42, 0.80, 1.0, alpha],
+        [0.14, 0.57, 0.97, alpha],
+    ) {
+        unsafe {
+            ctx.FillRoundedRectangle(&front_rr, &front_grad);
+        }
+    }
+
+    // Crisp 1px top specular bevel lip
+    if let Ok(lip) = make_brush(ctx, [1.0, 1.0, 1.0, 0.65 * alpha]) {
+        unsafe {
+            ctx.DrawLine(
+                Vector2 {
+                    x: x + r * 0.7,
+                    y: front_top + 0.7,
+                },
+                Vector2 {
+                    x: x + w - r * 0.7,
+                    y: front_top + 0.7,
+                },
+                &lip,
+                1.0,
+                None,
+            );
+        }
+    }
+
+    // Subtle bottom ridge outline
+    if let Ok(outline) = make_brush(ctx, [0.04, 0.28, 0.62, 0.20 * alpha]) {
+        unsafe {
+            ctx.DrawRoundedRectangle(&front_rr, &outline, 0.7, None);
         }
     }
 }
@@ -513,16 +843,18 @@ fn draw_genie_warp(
     ctx: &ID2D1DeviceContext,
     anim: &ActiveGenie,
     progress: f32,
+    alpha_mul: f32,
     palette: &DockPalette,
 ) {
     let p = progress.clamp(0.0, 1.0);
     let wr = anim.win_rect;
     let ir = anim.icon_rect;
-    let opacity = if p > 0.88 {
-        ((1.0 - p) / 0.12).clamp(0.0, 1.0)
+    let tail_fade = if p > 0.90 {
+        ((1.0 - p) / 0.10).clamp(0.0, 1.0)
     } else {
         1.0
     };
+    let opacity = (tail_fade * alpha_mul).clamp(0.0, 1.0);
 
     let top_y = lerp(wr.y, ir.y + ir.h * 0.25, p * p);
     let bottom_y = lerp(wr.bottom(), ir.bottom(), (p * 1.18).min(1.0).powf(0.8));
@@ -539,7 +871,7 @@ fn draw_genie_warp(
         let dst_left = lerp(wr.x, ir.x, curve);
         let dst_right = lerp(wr.right(), ir.right(), curve);
         let dst_top = top_y + v0 * total_h;
-        let dst_bottom = top_y + v1 * total_h + 0.6;
+        let dst_bottom = top_y + v1 * total_h + 0.7;
 
         let dst = D2D_RECT_F {
             left: dst_left,
@@ -560,7 +892,7 @@ fn draw_genie_warp(
                     bmp,
                     Some(&dst),
                     opacity,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
                     Some(&src),
                     None,
                 );
@@ -656,21 +988,22 @@ fn capture_window_snapshot(
             return None;
         }
 
-        let (dw, dh, final_bgra) = if w > MAX_SNAP_WIDTH {
-            let scale = MAX_SNAP_WIDTH as f32 / w as f32;
-            let nw = MAX_SNAP_WIDTH as u32;
-            let nh = ((h as f32 * scale).round() as u32).max(1);
+        // Skip CPU downscale for <= 1440px (Direct2D scales cleanly on GPU); fast 2x decimate above.
+        let (dw, dh, final_bgra) = if w > 1440 {
+            let nw = (w / 2).max(1) as u32;
+            let nh = (h / 2).max(1) as u32;
             let mut dst = vec![0u8; (nw * nh * 4) as usize];
-            for y in 0..nh {
-                let sy = ((y as f32 / scale) as usize).min((h - 1) as usize);
-                for x in 0..nw {
-                    let sx = ((x as f32 / scale) as usize).min((w - 1) as usize);
-                    let src_off = (sy * w as usize + sx) * 4;
-                    let dst_off = (y as usize * nw as usize + x as usize) * 4;
-                    dst[dst_off] = pixels[src_off];
-                    dst[dst_off + 1] = pixels[src_off + 1];
-                    dst[dst_off + 2] = pixels[src_off + 2];
-                    dst[dst_off + 3] = 255;
+            let src_stride = (w * 4) as usize;
+            for y in 0..nh as usize {
+                let srow = y * 2 * src_stride;
+                let drow = y * nw as usize * 4;
+                for x in 0..nw as usize {
+                    let s_off = srow + x * 8;
+                    let d_off = drow + x * 4;
+                    dst[d_off] = pixels[s_off];
+                    dst[d_off + 1] = pixels[s_off + 1];
+                    dst[d_off + 2] = pixels[s_off + 2];
+                    dst[d_off + 3] = 255;
                 }
             }
             (nw, nh, dst)
@@ -710,12 +1043,16 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-fn ease_in_out_cubic(t: f32) -> f32 {
+fn ease_in_out_quart(t: f32) -> f32 {
     if t < 0.5 {
-        4.0 * t * t * t
+        8.0 * t * t * t * t
     } else {
-        1.0 - (-2.0 * t + 2.0).powi(3) * 0.5
+        1.0 - (-2.0 * t + 2.0).powi(4) * 0.5
     }
+}
+
+fn ease_out_quint(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(5)
 }
 
 fn ease_out_cubic(t: f32) -> f32 {
@@ -723,10 +1060,10 @@ fn ease_out_cubic(t: f32) -> f32 {
 }
 
 unsafe extern "system" fn genie_wnd_proc(
-    hwnd: windows::Win32::Foundation::HWND,
+    hwnd: HWND,
     msg: u32,
-    wparam: windows::Win32::Foundation::WPARAM,
-    lparam: windows::Win32::Foundation::LPARAM,
+    wparam: WPARAM,
+    lparam: LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }

@@ -1,13 +1,18 @@
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    SetWindowRgn,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ANIMATIONINFO, EnumWindows, FindWindowW, GetClassNameW, SPI_GETANIMATION, SPI_SETANIMATION,
-    SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_SHOWNA, ShowWindow, SystemParametersInfoW,
+    ANIMATIONINFO, EnumWindows, FindWindowW, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW,
+    IsWindowVisible, LWA_ALPHA, SPI_GETANIMATION, SPI_SETANIMATION, SPI_SETWORKAREA,
+    SPIF_SENDCHANGE, SW_HIDE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, w};
 
@@ -16,20 +21,113 @@ use crate::win_util::{from_wide_slice, primary_monitor_info};
 static NATIVE_TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static WORK_AREA_EXPANDED: AtomicBool = AtomicBool::new(false);
 static SAVED_WORK_AREAS: Mutex<Vec<RECT>> = Mutex::new(Vec::new());
+static SAVED_TRAY_EXSTYLES: Mutex<Option<HashMap<isize, isize>>> = Mutex::new(None);
 static SAVED_OS_MIN_ANIM: Mutex<Option<i32>> = Mutex::new(None);
 
 pub fn is_native_taskbar_hidden() -> bool {
     NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst)
 }
 
+/// Completely cloaks a native taskbar window so Windows 11 cannot flash it
+/// for even a single frame when pressing Start or opening an app.
+fn cloak_taskbar_hwnd(hwnd: HWND) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let key = hwnd.0 as isize;
+    let cur_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as isize;
+    if let Ok(mut guard) = SAVED_TRAY_EXSTYLES.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.entry(key).or_insert(cur_style);
+    }
+
+    let layered = WS_EX_LAYERED.0 as isize;
+    let trans = WS_EX_TRANSPARENT.0 as isize;
+    let cloaked_style = cur_style | layered | trans;
+
+    unsafe {
+        if cloaked_style != cur_style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cloaked_style);
+        }
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        let rgn = CreateRectRgn(0, 0, 0, 0);
+        if SetWindowRgn(hwnd, Some(rgn), true) == 0 {
+            let _ = DeleteObject(rgn.into());
+        }
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+fn uncloak_taskbar_hwnd(hwnd: HWND) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let key = hwnd.0 as isize;
+    let saved_style = SAVED_TRAY_EXSTYLES
+        .lock()
+        .ok()
+        .and_then(|mut g| g.as_mut().and_then(|m| m.remove(&key)));
+
+    unsafe {
+        let _ = SetWindowRgn(hwnd, None, true);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        let target_style = match saved_style {
+            Some(orig) => orig,
+            None => {
+                let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as isize;
+                cur & !((WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize)
+            }
+        };
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, target_style);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
+    }
+}
+
+/// Fast path invoked by `EVENT_OBJECT_SHOW` hook when Explorer tries to pop the native taskbar back up.
+pub fn rehide_taskbar_hwnd_if_needed(hwnd: HWND) {
+    if !is_native_taskbar_hidden() || hwnd.is_invalid() {
+        return;
+    }
+    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        cloak_taskbar_hwnd(hwnd);
+    }
+}
+
+/// Re-applies cloaking across primary and secondary taskbars (used on Start click, display change, or `TaskbarCreated`).
+pub fn enforce_native_taskbar_hidden() {
+    if !is_native_taskbar_hidden() {
+        return;
+    }
+    if let Ok(main_tray) = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
+        && !main_tray.is_invalid()
+    {
+        cloak_taskbar_hwnd(main_tray);
+    }
+    unsafe {
+        let _ = EnumWindows(Some(enum_secondary_tray_proc), LPARAM(0));
+    }
+}
+
 pub fn set_native_taskbar_hidden(hide: bool, expand_work_area: bool) {
-    let cmd = if hide { SW_HIDE } else { SW_SHOWNA };
+    // Store desired state first so concurrent EVENT_OBJECT_SHOW hooks stay consistent.
+    NATIVE_TASKBAR_HIDDEN.store(hide, Ordering::SeqCst);
 
     if let Ok(main_tray) = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
         && !main_tray.is_invalid()
     {
-        unsafe {
-            let _ = ShowWindow(main_tray, cmd);
+        if hide {
+            cloak_taskbar_hwnd(main_tray);
+        } else {
+            uncloak_taskbar_hwnd(main_tray);
         }
     }
 
@@ -37,8 +135,6 @@ pub fn set_native_taskbar_hidden(hide: bool, expand_work_area: bool) {
     unsafe {
         let _ = EnumWindows(Some(enum_secondary_tray_proc), LPARAM(show_flag));
     }
-
-    NATIVE_TASKBAR_HIDDEN.store(hide, Ordering::SeqCst);
 
     if hide && expand_work_area {
         set_expand_work_area(true);
@@ -98,7 +194,8 @@ pub fn set_expand_work_area(expand: bool) {
     }
 }
 
-/// Fallback used by `--restore-taskbar` when no saved work area exists in memory.
+/// Fallback used by `--restore-taskbar` when no saved state exists in memory.
+/// Also restores Windows native minimize/restore animations in case v0.3.0 exited abruptly.
 pub fn restore_work_area_fallback() {
     let mut monitors: Vec<(RECT, RECT)> = Vec::new();
     unsafe {
@@ -131,45 +228,35 @@ pub fn restore_work_area_fallback() {
             }
         }
     }
+    ensure_os_window_animation_enabled();
 }
 
-pub fn set_os_window_animation_disabled(disable: bool) {
-    if disable {
-        let mut info = ANIMATIONINFO {
+pub fn ensure_os_window_animation_enabled() {
+    let mut info = ANIMATIONINFO {
+        cbSize: size_of::<ANIMATIONINFO>() as u32,
+        iMinAnimate: 0,
+    };
+    let got = unsafe {
+        SystemParametersInfoW(
+            SPI_GETANIMATION,
+            info.cbSize,
+            Some((&mut info as *mut ANIMATIONINFO).cast()),
+            Default::default(),
+        )
+    };
+    if got.is_ok() && info.iMinAnimate == 0 {
+        let mut enabled = ANIMATIONINFO {
             cbSize: size_of::<ANIMATIONINFO>() as u32,
-            iMinAnimate: 0,
+            iMinAnimate: 1,
         };
-        let got = unsafe {
-            SystemParametersInfoW(
-                SPI_GETANIMATION,
-                info.cbSize,
-                Some((&mut info as *mut ANIMATIONINFO).cast()),
-                Default::default(),
-            )
-        };
-        if got.is_ok() {
-            if let Ok(mut saved) = SAVED_OS_MIN_ANIM.lock()
-                && saved.is_none()
-            {
-                *saved = Some(info.iMinAnimate);
-            }
-            if info.iMinAnimate != 0 {
-                let mut disabled = ANIMATIONINFO {
-                    cbSize: size_of::<ANIMATIONINFO>() as u32,
-                    iMinAnimate: 0,
-                };
-                unsafe {
-                    let _ = SystemParametersInfoW(
-                        SPI_SETANIMATION,
-                        disabled.cbSize,
-                        Some((&mut disabled as *mut ANIMATIONINFO).cast()),
-                        SPIF_SENDCHANGE,
-                    );
-                }
-            }
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_SETANIMATION,
+                enabled.cbSize,
+                Some((&mut enabled as *mut ANIMATIONINFO).cast()),
+                SPIF_SENDCHANGE,
+            );
         }
-    } else {
-        restore_os_window_animation();
     }
 }
 
@@ -223,26 +310,25 @@ unsafe extern "system" fn enum_secondary_tray_proc(hwnd: HWND, lparam: LPARAM) -
     if len > 0 {
         let class_name = from_wide_slice(&class_buf[..len as usize]);
         if class_name == "Shell_SecondaryTrayWnd" {
-            let cmd = if lparam.0 == 0 { SW_HIDE } else { SW_SHOWNA };
-            unsafe {
-                let _ = ShowWindow(hwnd, cmd);
+            if lparam.0 == 0 {
+                cloak_taskbar_hwnd(hwnd);
+            } else {
+                uncloak_taskbar_hwnd(hwnd);
             }
         }
     }
     BOOL(1)
 }
 
-/// RAII guard guaranteeing the native Windows taskbar, work areas, and OS window
-/// animation settings are always restored on normal exit or panic unwind.
+/// RAII guard guaranteeing the native Windows taskbar and work areas are always
+/// restored on normal exit or panic unwind, while preserving native Windows 11 DWM animations.
 pub struct TaskbarGuard;
 
 impl TaskbarGuard {
-    pub fn new(hide_initially: bool, expand_work_area: bool, disable_os_anim: bool) -> Self {
+    pub fn new(hide_initially: bool, expand_work_area: bool) -> Self {
+        ensure_os_window_animation_enabled();
         if hide_initially {
             set_native_taskbar_hidden(true, expand_work_area);
-        }
-        if disable_os_anim {
-            set_os_window_animation_disabled(true);
         }
         Self
     }

@@ -1,34 +1,32 @@
-# SilkDock v0.3 (`Windows-to-Mac`)
+# SilkDock v0.4 (`Windows-to-Mac`)
 
 基于 **Rust + Win32 + `Windows.UI.Composition` + Direct2D 1.1** 的轻量级 Windows 11 macOS 风格桌面套件。
 
-全部显示器与浮窗（多屏底栏 Dock、多屏顶部菜单栏、控制中心、实时缩略图预览、Genie 与打开缩放动画层、Spotlight 搜索、桌面时钟日历组件）共享**同一个 `GraphicsCore` GPU 实例与图标缓存**，无 WebView / 无浏览器内核 / 无 GC，静止时阻塞于消息队列保持极低内存占用与近乎 **0% CPU**。
+全部显示器与浮窗（多屏底栏 Dock、多屏顶部菜单栏、Apple 风格桌面图标层、控制中心、实时缩略图预览、Genie / 关闭淡出 / 桌面图标打开弹出动画层、Spotlight 搜索、桌面时钟日历组件）共享**同一个 `GraphicsCore` GPU 实例与图标缓存**，无 WebView / 无浏览器内核 / 无 GC，静止时阻塞于消息队列保持极低内存占用与近乎 **0% CPU**。
 
-## v0.3.0 重点升级
+## v0.4.0 重点修复与升级
 
-1. **桌面文件夹与全局窗口丝滑动画**：关闭生硬的 Windows 默认最小化动画（退出/崩溃自动还原）；从桌面双击打开文件夹或启动新窗口时触发 **220ms macOS Finder 缩放光晕动画**；通过窗口标题栏 `—` 最小化同样触发 **Genie 漏斗飞入 Dock 动效**。
-2. **Apple 级图标设计哲学**：彻底移除浑浊底板与雾面椭圆眩光。为 **开始按钮**、**访达（Explorer）**、**备忘录（Notepad）**、**终端 / PowerShell** 内置精绘 Apple 风格矢量圆角方片图标；其余第三方图标自动裁剪多余透明留白并按全铺满 / 瓷白底板 / 深曜石底板自适应排布，仅保留细腻的顶部 1px 高光倒角边。
-3. **Apple 风格控制中心 + USB 安全弹出 + 后台任务**：顶部菜单栏右侧新增双滑块控制中心图标。插入 U 盘时自动出现 `⏏` 安全弹出图标（基于 `FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME` + `IOCTL_STORAGE_EJECT_MEDIA`，并附带 Windows 安全删除硬件兜底）；控制中心内汇总常见后台驻留应用（微信、QQ、Steam、网易云、Clash 等）与快捷入口（系统托盘 `Win+B`、快捷设置 `Win+A`）。
-4. **修复屏幕底部图标点击失效 Bug**：为所有 `WS_EX_NOREDIRECTIONBITMAP` 透明叠层正确配合 `WS_EX_LAYERED | WS_EX_TRANSPARENT`（不调用 `SetLayeredWindowAttributes`），并应用菲茨定律将 Dock 命中区域向下延伸至屏幕最底像素。
-5. **完整多显示器支持**：所有已连接的主屏/扩展屏均拥有独立响应的 Dock 与顶部菜单栏，热插拔/改分辨率时自动重建，全屏隐藏按显示器独立生效。
-6. **窗口最大化填满全屏 + 底栏自动淡化**：隐藏原生任务栏时同步扩展各显示器工作区（`SPI_SETWORKAREA`），消除底部 48px 空白；有窗口最大化时底栏 Dock 平滑淡化并完全穿透点击，鼠标触碰底边缘瞬间唤醒。
-7. **窗口最大化时顶部菜单栏自动淡化**：有窗口最大化时顶部菜单栏自动淡化并完全穿透，绝不遮挡右上角最小化 / 最大化 / 关闭按钮；鼠标轻触顶边缘立刻浮现。
-8. **QQ / 微信新消息提醒**：综合监听任务栏闪烁事件（`HSHELL_FLASH`）与窗口标题未读数（如 `(3) 微信`、`QQ (12)`、`[5条新消息]`），提供三重提示：**Dock 图标右上角 `#FF3B30` 红点/数字角标**、**柔和两连跳动画**、以及**顶部菜单栏红色消息胶囊**（点击直达对应窗口）。
+1. **自动同步 Windows 原生固定任务栏应用**：读取 `%APPDATA%\...\User Pinned\TaskBar` 与注册表 `Taskband\Favorites` 二进制顺序，按完全相同的先后顺序将你固定在 Windows 11 任务栏上的应用（包括 Antigravity 等 UWP / Electron / 传统桌面应用）自动显示在 Dock 中；同时支持 **Dock 右键「固定到 Dock / 从 Dock 取消固定」** 并记忆排除列表。
+2. **全面升级丝滑开关窗口动画**：
+   - 保留 Windows 11 原生 GPU DWM 窗口打开/最大化过渡（不再全局关闭 `SPI_SETANIMATION`）。
+   - **48 条带高清 Genie 漏斗变形**（`HIGH_QUALITY_CUBIC` 插值）：先截屏后计时、先渲染第 0 帧再隐藏原窗口，彻底消除跳帧与闪烁；恢复时增加 **65ms 柔和交叉淡入淡出**。
+   - 预览卡片 `×` 或右键关闭窗口时播放 **190ms macOS 缩放淡出（`CloseFade`）**。
+3. **点击后台 QQ / 微信直接唤醒已登录窗口**：扫描同一 exe 下所有进程（兼容多进程 QQNT / 新版微信 `Weixin.exe` / 旧版 `WeChat.exe` / Steam / 网易云等）的隐藏主窗口，通过 `AllowSetForegroundWindow` + `AttachThreadInput` 可靠置顶唤醒，绝不误开第二个登录窗口。
+4. **彻底根治原生任务栏闪烁**：隐藏原生任务栏时叠加 `WS_EX_LAYERED | WS_EX_TRANSPARENT`、`LWA_ALPHA = 0` 与空区域 `SetWindowRgn(0,0,0,0)`，并在 `EVENT_OBJECT_SHOW`、点击「开始」按钮与 `TaskbarCreated` 时毫秒级重隐，退出/崩溃/`--restore-taskbar` 时无损还原。
+5. **全新 Apple 风格桌面图标与打开动画**：
+   - 接管桌面壁纸层（`HWND_BOTTOM`）：**天蓝渐变 macOS 文件夹**、**去快捷方式箭头的圆角方片应用图标**、**带折角与彩色格式标签的文档卡片（PDF/DOC/XLS/PPT/ZIP/图片/视频等）**。
+   - 支持悬停弹簧微放大、选中毛玻璃底框与蓝色标题胶囊、拖动网格吸附并持久化位置、双击触发 **260ms macOS 图标放大弹出光环动画（`IconLaunchBurst`）**，以及完整右键菜单（打开、打开位置、固定到 Dock、属性、移到废纸篓、新建文件夹、自动整理、一键切换回 Windows 原生桌面）。
+
+## v0.3.0 核心功能保留
+
+- Apple 精绘内置 Dock 图标（开始按钮、访达、备忘录、终端/PowerShell）与透明留白裁剪
+- 右上角控制中心（系统托盘 `Win+B`、快捷设置 `Win+A`、U 盘安全弹出与后台任务列表）
+- 多显示器独立 Dock 与菜单栏、热插拔自动重建
+- 隐藏原生任务栏后扩展工作区至 100% 高度，窗口最大化时顶/底栏平滑淡化并穿透点击
+- QQ / 微信等新消息角标（`#FF3B30`）、柔和两连跳与顶部红色消息胶囊
 
 ## 快捷键与安全恢复
 
 - **`Alt + Space`**：打开 / 关闭 Spotlight 搜索
-- **`Ctrl + Alt + Shift + T`**：随时紧急切换 Windows 原生任务栏显隐（同步恢复显示器工作区）
-- **命令行强制恢复**：`silkdock.exe --restore-taskbar --restore-desktop`
-- **异常保护**：退出、注销或 panic 时自动恢复被隐藏的原生任务栏、显示器工作区、系统动画设置与桌面图标。
-
-## 下载与使用
-
-1. 打开仓库 **Actions** 页面，进入最新成功的 **Build & Test SilkDock** 运行记录。
-2. 下载 **`SilkDock-windows-x86_64`** 压缩包并解压运行 `silkdock.exe`。
-3. 配置文件位于 `%APPDATA%\SilkDock\config.toml`（完全兼容 v0.1 / v0.2 旧配置）。
-
-## 工程结构
-
-- `crates/dock-core`：跨平台核心库（弹簧引擎、注意力弹跳、布局/菲茨定律命中、未读数标题解析、日历、Spotlight 搜索与计算器、主题色板、TOML 配置及 25 项单元测试）
-- `crates/dock-win`：Windows 11 原生宿主（共享 `GraphicsCore`、多屏 Dock/菜单栏、控制中心、USB 弹出与后台进程枚举、Apple 矢量图标、Genie/OpenZoom 动画、实时预览、Spotlight、Hot Corners、桌面组件与安全守卫）
+- **`Ctrl + Alt + Shift + T`**：随时紧急切换 Windows 原生任务栏显隐（同步恢复工作区）
+- **命令行强制恢复**：`silkdock.exe --restore-taskbar --restore-desktop`（同时还原原生任务栏、工作区、系统动画开关与桌面图标）

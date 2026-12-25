@@ -10,7 +10,7 @@ pub use calendar::{CalendarMonth, days_in_month, is_leap_year, weekday_mon0, wee
 pub use config::{
     AnimationConfig, AppearanceConfig, BehaviorConfig, CornerAction, DockConfig, HotCornersConfig,
     IconStyle, MenuBarConfig, NotificationConfig, PinnedApp, PreviewConfig, SpotlightConfig,
-    ThemeMode, WidgetConfig, WindowAnimationConfig,
+    ThemeMode, WidgetConfig, WindowAnimationConfig, merge_pinned_apps,
 };
 pub use layout::{DockItemKind, DockLayoutFrame, ItemLayout, RectF, TooltipLayout};
 pub use model::{

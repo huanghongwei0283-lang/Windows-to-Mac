@@ -51,7 +51,7 @@ impl TrayIcon {
             nid.hIcon = icon;
         }
 
-        let tip: Vec<u16> = "SilkDock v0.3 — macOS 风格桌面套件".encode_utf16().collect();
+        let tip: Vec<u16> = "SilkDock v0.4 — macOS 风格桌面套件".encode_utf16().collect();
         let copy_len = tip.len().min(nid.szTip.len().saturating_sub(1));
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
 

@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use dock_core::{
-    AppKey, BounceMode, CornerAction, DockConfig, DockItemKind, DockModel, DockPalette, RectF,
-    ResolvedTheme, RunningWindowGroup, SpotlightAction, SystemCommand,
+    AppKey, BounceMode, CornerAction, DockConfig, DockItemKind, DockModel, DockPalette, PinnedApp,
+    RectF, ResolvedTheme, RunningWindowGroup, SpotlightAction, SystemCommand, merge_pinned_apps,
     parse_unread_count_from_title,
 };
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -17,37 +17,35 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowTextLengthW,
-    GetWindowTextW, HWND_TOPMOST, IsIconic, KillTimer, LoadCursorW, MF_SEPARATOR, MF_STRING, MSG,
-    PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterShellHookWindow, RegisterWindowMessageW, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
-    WM_HOTKEY, WM_LBUTTONDOWN, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    WS_VISIBLE,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowTextLengthW, GetWindowTextW,
+    HWND_TOPMOST, IsIconic, KillTimer, LoadCursorW, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterShellHookWindow,
+    RegisterWindowMessageW, SW_SHOW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetTimer, SetWindowPos, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN, WM_QUERYENDSESSION,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::compositor::CompositorRenderer;
 use crate::control_center::{ControlCenterAction, ControlCenterPopup, NotificationAlert};
-use crate::desktop::{
-    is_desktop_icons_hidden, restore_desktop_icons_if_hidden, set_desktop_icons_hidden,
-};
+use crate::desktop::{restore_desktop_icons_if_hidden, set_desktop_icons_hidden};
 use crate::devices::{self, BackgroundApp, RemovableDrive};
 use crate::fullscreen::{is_foreground_fullscreen, is_monitor_window_maximized};
 use crate::graphics::GraphicsCore;
 use crate::hot_corners::HotCornersTracker;
 use crate::icons::IconCache;
 use crate::input_sim;
+use crate::mac_desktop::{DesktopAction, MacDesktopIcons};
 use crate::menubar::{MenuBarAction, TopMenuBar};
 use crate::preview::{PreviewAction, WindowPreviewPopup};
 use crate::spotlight::SpotlightModal;
 use crate::taskbar::{
-    TaskbarGuard, is_native_taskbar_hidden, restore_native_taskbar_always,
-    set_native_taskbar_hidden, set_os_window_animation_disabled,
+    TaskbarGuard, enforce_native_taskbar_hidden, is_native_taskbar_hidden,
+    restore_native_taskbar_always, set_native_taskbar_hidden,
 };
 use crate::tray::{
     CMD_EXIT, CMD_OPEN_CONFIG_DIR, CMD_OPEN_SPOTLIGHT, CMD_RELOAD_CONFIG, CMD_TOGGLE_AUTO_HIDE,
@@ -58,13 +56,14 @@ use crate::widgets::DesktopWidget;
 use crate::win_util::{
     MonitorMetrics, default_config_path, detect_default_pinned_apps, enumerate_all_monitors,
     is_system_light_theme, monitor_containing_point, monitor_index_for_hwnd,
-    set_window_click_through,
+    read_windows_taskbar_pinned_apps, set_window_click_through,
 };
 use crate::window_anim::GenieAnimator;
 use crate::windows_tracker::{
-    WM_APP_WINDOW_MINIMIZED, WM_APP_WINDOWS_CHANGED, WindowEventHooks, activate_or_toggle_group,
-    clear_windows_dirty, enumerate_running_groups, get_window_title_and_rect, is_desktop_window,
-    launch_app, query_hwnd_exe_and_title,
+    WM_APP_WINDOWS_CHANGED, WindowEventHooks, activate_or_toggle_group,
+    activate_running_app_by_exe, clear_windows_dirty, enumerate_running_groups,
+    force_activate_window, get_window_title_and_rect, is_multi_instance_risk_im,
+    is_process_running_by_exe, launch_app, query_hwnd_exe_and_title,
 };
 
 const WM_CONTEXTMENU_MSG: u32 = 0x007B;
@@ -78,6 +77,8 @@ const WM_APP_WAKE_LOOP: u32 = WM_APP + 30;
 const DOCK_CTX_FOCUS: usize = 3001;
 const DOCK_CTX_NEW: usize = 3002;
 const DOCK_CTX_CLOSE_ALL: usize = 3003;
+const DOCK_CTX_PIN: usize = 3004;
+const DOCK_CTX_UNPIN: usize = 3005;
 
 thread_local! {
     static PENDING_EVENTS: RefCell<PendingEvents> = RefCell::new(PendingEvents::default());
@@ -89,7 +90,7 @@ struct PendingEvents {
     display_dirty: bool,
     theme_dirty: bool,
     devices_dirty: bool,
-    minimized_hwnds: Vec<usize>,
+    taskbar_created: bool,
     flashed_hwnds: Vec<usize>,
     left_click: Option<(isize, i32, i32)>,
     right_click: Option<(isize, i32, i32)>,
@@ -98,6 +99,7 @@ struct PendingEvents {
     toggle_spotlight_hotkey: bool,
     quit: bool,
     shell_hook_msg: u32,
+    taskbar_created_msg: u32,
 }
 
 struct MonitorSurface {
@@ -119,9 +121,9 @@ impl MonitorSurface {
         hinstance: HINSTANCE,
         dock_class: PCWSTR,
         monitor: MonitorMetrics,
-        config: &DockConfig,
+        effective_config: &DockConfig,
     ) -> Result<Self> {
-        let model = DockModel::new(config.clone(), monitor.logical_size());
+        let model = DockModel::new(effective_config.clone(), monitor.logical_size());
         let strip_h_phys = (model.strip_logical_height() * monitor.scale).ceil().max(120.0) as i32;
         let strip_top = monitor.top + monitor.height - strip_h_phys;
 
@@ -154,7 +156,7 @@ impl MonitorSurface {
             strip_h_phys as u32,
             monitor.scale,
         )?;
-        let menubar = TopMenuBar::new(gfx, hinstance, monitor, &config.menubar)?;
+        let menubar = TopMenuBar::new(gfx, hinstance, monitor, &effective_config.menubar)?;
 
         Ok(Self {
             monitor,
@@ -213,18 +215,43 @@ pub fn load_or_create_config() -> (DockConfig, PathBuf) {
         return (cfg, path);
     }
 
+    let win_pinned = read_windows_taskbar_pinned_apps();
     let cfg = DockConfig {
-        pinned: detect_default_pinned_apps(),
+        pinned: if win_pinned.is_empty() {
+            detect_default_pinned_apps()
+        } else {
+            win_pinned
+        },
         ..Default::default()
     };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(toml_text) = cfg.to_toml_string() {
-        let header = "# SilkDock v0.3 配置文件 — 修改后可通过托盘菜单「重新加载配置文件」即时生效\n# 快捷键: Ctrl+Alt+Shift+T 切换原生任务栏 | Alt+Space 打开 Spotlight 搜索\n\n";
+        let header = "# SilkDock v0.4 配置文件 — 修改后可通过托盘菜单「重新加载配置文件」即时生效\n# 快捷键: Ctrl+Alt+Shift+T 切换原生任务栏 | Alt+Space 打开 Spotlight 搜索\n\n";
         let _ = std::fs::write(&path, format!("{header}{toml_text}"));
     }
     (cfg, path)
+}
+
+fn build_effective_config(base: &DockConfig) -> DockConfig {
+    let mut effective = base.clone();
+    if base.behavior.sync_windows_pinned {
+        let win_pinned = read_windows_taskbar_pinned_apps();
+        if !win_pinned.is_empty() {
+            effective.pinned = merge_pinned_apps(&win_pinned, &base.pinned, &base.unpinned_keys);
+        }
+    }
+    effective
+}
+
+fn sync_desktop_icon_mode(config: &DockConfig) {
+    let hide_native = config.widgets.hide_desktop_icons || config.widgets.apple_desktop_icons;
+    set_desktop_icons_hidden(hide_native);
+}
+
+fn dock_safe_height(config: &DockConfig) -> f32 {
+    config.appearance.icon_size + config.appearance.pill_padding_y * 2.0 + config.appearance.bottom_margin + 12.0
 }
 
 pub fn run() -> Result<()> {
@@ -232,11 +259,8 @@ pub fn run() -> Result<()> {
     let _taskbar_guard = TaskbarGuard::new(
         config.behavior.hide_native_taskbar,
         config.behavior.expand_work_area,
-        config.behavior.disable_os_window_anim,
     );
-    if config.widgets.hide_desktop_icons {
-        set_desktop_icons_hidden(true);
-    }
+    sync_desktop_icon_mode(&config);
 
     let own_pid = std::process::id();
     let hinstance = unsafe { GetModuleHandleW(None)? };
@@ -282,8 +306,11 @@ pub fn run() -> Result<()> {
     };
 
     let shell_hook_msg = unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) };
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     PENDING_EVENTS.with(|ev| {
-        ev.borrow_mut().shell_hook_msg = shell_hook_msg;
+        let mut e = ev.borrow_mut();
+        e.shell_hook_msg = shell_hook_msg;
+        e.taskbar_created_msg = taskbar_created_msg;
     });
     unsafe {
         let _ = RegisterShellHookWindow(host_hwnd);
@@ -306,16 +333,27 @@ pub fn run() -> Result<()> {
     let _win_hooks = WindowEventHooks::install(host_hwnd);
     let tray = TrayIcon::new(host_hwnd);
 
+    let mut effective_config = build_effective_config(&config);
+
     // Single shared GPU/Composition/Direct2D/DirectWrite device across ALL monitors & overlays.
     let mut gfx = GraphicsCore::new(None)?;
     let monitors = enumerate_all_monitors();
-    let mut surfaces = build_monitor_surfaces(&gfx, hinstance.into(), dock_class, &monitors, &config)?;
+    let mut surfaces =
+        build_monitor_surfaces(&gfx, hinstance.into(), dock_class, &monitors, &effective_config)?;
     let primary_mon = surfaces[0].monitor;
 
     let mut preview = WindowPreviewPopup::new(&gfx, hinstance.into(), primary_mon)?;
     let mut genie = GenieAnimator::new(&gfx, hinstance.into(), primary_mon)?;
     let mut spotlight = SpotlightModal::new(&gfx, hinstance.into(), primary_mon)?;
     let mut control_center = ControlCenterPopup::new(&gfx, hinstance.into(), primary_mon)?;
+    let mut mac_desktop = MacDesktopIcons::new(
+        &gfx,
+        hinstance.into(),
+        primary_mon,
+        config.widgets.apple_desktop_icons && !config.widgets.hide_desktop_icons,
+        config.menubar.height,
+        dock_safe_height(&config),
+    )?;
     let mut widget = DesktopWidget::new(
         &gfx,
         hinstance.into(),
@@ -331,27 +369,13 @@ pub fn run() -> Result<()> {
     let mut idle_timer_running = false;
     let mut needs_render = true;
     let mut animating = false;
-    let mut prev_lbutton_down = false;
 
     let mut usb_drives: Vec<RemovableDrive> = devices::list_removable_drives();
     let mut bg_apps: Vec<BackgroundApp> = Vec::new();
     let mut alerts: Vec<NotificationAlert> = Vec::new();
     let mut last_bounce_at: HashMap<AppKey, Instant> = HashMap::new();
-    let mut known_hwnds: HashSet<usize> = HashSet::new();
-    let mut last_window_rects: HashMap<usize, RECT> = HashMap::new();
-    let mut last_desktop_click: Option<((i32, i32), Instant)> = None;
-    let mut last_self_anim: Option<(usize, Instant)> = None;
 
     let (mut groups, mut focused_hwnd) = enumerate_running_groups(own_pid);
-    for g in &groups {
-        for &raw in &g.hwnds {
-            known_hwnds.insert(raw);
-            let (_, rect) = get_window_title_and_rect(raw);
-            if let Some(r) = rect {
-                last_window_rects.insert(raw, r);
-            }
-        }
-    }
     sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
 
     let init_palette = build_palette(&config, system_is_light);
@@ -417,7 +441,7 @@ pub fn run() -> Result<()> {
                 display_dirty: e.display_dirty,
                 theme_dirty: e.theme_dirty,
                 devices_dirty: e.devices_dirty,
-                minimized_hwnds: std::mem::take(&mut e.minimized_hwnds),
+                taskbar_created: e.taskbar_created,
                 flashed_hwnds: std::mem::take(&mut e.flashed_hwnds),
                 left_click: e.left_click.take(),
                 right_click: e.right_click.take(),
@@ -426,11 +450,13 @@ pub fn run() -> Result<()> {
                 toggle_spotlight_hotkey: e.toggle_spotlight_hotkey,
                 quit: e.quit,
                 shell_hook_msg: e.shell_hook_msg,
+                taskbar_created_msg: e.taskbar_created_msg,
             };
             e.windows_dirty = false;
             e.display_dirty = false;
             e.theme_dirty = false;
             e.devices_dirty = false;
+            e.taskbar_created = false;
             e.tray_menu_requested = false;
             e.toggle_taskbar_hotkey = false;
             e.toggle_spotlight_hotkey = false;
@@ -453,16 +479,11 @@ pub fn run() -> Result<()> {
         };
         let all_monitors: Vec<MonitorMetrics> = surfaces.iter().map(|s| s.monitor).collect();
         let cursor_mon_idx = monitor_containing_point(&all_monitors, cursor_phys);
-
-        // Detect desktop icon double-clicks so newly launched folders zoom out from click spot!
         let lbutton_down = (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0;
-        if lbutton_down && !prev_lbutton_down {
-            let fg = unsafe { GetForegroundWindow() };
-            if is_desktop_window(fg) {
-                last_desktop_click = Some((cursor_phys, now));
-            }
+
+        if ev.taskbar_created && is_native_taskbar_hidden() {
+            enforce_native_taskbar_hidden();
         }
-        prev_lbutton_down = lbutton_down;
 
         if ev.toggle_taskbar_hotkey {
             let hide = !is_native_taskbar_hidden();
@@ -489,7 +510,7 @@ pub fn run() -> Result<()> {
                 native_taskbar_hidden: is_native_taskbar_hidden(),
                 auto_hide: config.behavior.auto_hide,
                 menubar_enabled: config.menubar.enabled,
-                desktop_icons_hidden: is_desktop_icons_hidden(),
+                desktop_icons_hidden: config.widgets.hide_desktop_icons,
                 widget_enabled: config.widgets.enabled,
             };
             if let Some(cmd) = tray.show_context_menu(&state) {
@@ -507,28 +528,31 @@ pub fn run() -> Result<()> {
                     }
                     CMD_TOGGLE_AUTO_HIDE => {
                         config.behavior.auto_hide = !config.behavior.auto_hide;
-                        apply_config_to_surfaces(&mut surfaces, &config);
+                        effective_config = build_effective_config(&config);
+                        apply_config_to_surfaces(&mut surfaces, &effective_config);
                         save_config_quiet(&config, &config_path);
                     }
                     CMD_TOGGLE_MENUBAR => {
                         config.menubar.enabled = !config.menubar.enabled;
-                        apply_config_to_surfaces(&mut surfaces, &config);
+                        effective_config = build_effective_config(&config);
+                        apply_config_to_surfaces(&mut surfaces, &effective_config);
                         save_config_quiet(&config, &config_path);
                     }
                     CMD_TOGGLE_DESKTOP_ICONS => {
-                        let next = !is_desktop_icons_hidden();
-                        set_desktop_icons_hidden(next);
-                        config.widgets.hide_desktop_icons = next;
-                        apply_config_to_surfaces(&mut surfaces, &config);
+                        config.widgets.hide_desktop_icons = !config.widgets.hide_desktop_icons;
+                        sync_desktop_icon_mode(&config);
+                        effective_config = build_effective_config(&config);
+                        apply_config_to_surfaces(&mut surfaces, &effective_config);
                         save_config_quiet(&config, &config_path);
                     }
                     CMD_TOGGLE_WIDGET => {
                         config.widgets.enabled = !config.widgets.enabled;
-                        apply_config_to_surfaces(&mut surfaces, &config);
+                        effective_config = build_effective_config(&config);
+                        apply_config_to_surfaces(&mut surfaces, &effective_config);
                         save_config_quiet(&config, &config_path);
                     }
                     CMD_RELOAD_CONFIG => {
-                        if let Some(new_cfg) = reload_config(
+                        if let Some((new_base, new_eff)) = reload_config(
                             host_hwnd,
                             &config_path,
                             &gfx,
@@ -539,10 +563,12 @@ pub fn run() -> Result<()> {
                             &mut genie,
                             &mut spotlight,
                             &mut control_center,
+                            &mut mac_desktop,
                             &mut widget,
                             &mut icons,
                         ) {
-                            config = new_cfg;
+                            config = new_base;
+                            effective_config = new_eff;
                             sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
                         }
                     }
@@ -556,12 +582,19 @@ pub fn run() -> Result<()> {
 
         if ev.display_dirty {
             let new_monitors = enumerate_all_monitors();
-            if is_native_taskbar_hidden() && config.behavior.expand_work_area {
-                crate::taskbar::set_expand_work_area(true);
+            if is_native_taskbar_hidden() {
+                enforce_native_taskbar_hidden();
+                if config.behavior.expand_work_area {
+                    crate::taskbar::set_expand_work_area(true);
+                }
             }
-            if let Ok(rebuilt) =
-                build_monitor_surfaces(&gfx, hinstance.into(), dock_class, &new_monitors, &config)
-            {
+            if let Ok(rebuilt) = build_monitor_surfaces(
+                &gfx,
+                hinstance.into(),
+                dock_class,
+                &new_monitors,
+                &effective_config,
+            ) {
                 surfaces = rebuilt;
                 sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
                 let pm = surfaces[0].monitor;
@@ -569,6 +602,7 @@ pub fn run() -> Result<()> {
                 genie.resize(pm);
                 spotlight.set_monitor(pm);
                 control_center.set_monitor(pm);
+                mac_desktop.update_layout(pm, config.menubar.height, dock_safe_height(&config));
                 widget.update_layout(pm, &config.widgets, config.menubar.height);
                 icons.clear();
             }
@@ -581,39 +615,7 @@ pub fn run() -> Result<()> {
             needs_render = true;
         }
 
-        // System-wide minimize Genie animation (even when minimized via titlebar `—` button!).
-        if config.window_animation.enabled {
-            for min_hwnd in ev.minimized_hwnds {
-                let is_self = last_self_anim
-                    .is_some_and(|(h, t)| h == min_hwnd && now.duration_since(t) < Duration::from_millis(500));
-                if is_self || genie.is_animating() {
-                    continue;
-                }
-                if let Some(&cached_rect) = last_window_rects.get(&min_hwnd) {
-                    let center = (
-                        (cached_rect.left + cached_rect.right) / 2,
-                        (cached_rect.top + cached_rect.bottom) / 2,
-                    );
-                    let m_idx = monitor_containing_point(&all_monitors, center);
-                    let surf = &surfaces[m_idx];
-                    let icon_rect = surf
-                        .model
-                        .item_rect_by_hwnd(min_hwnd)
-                        .map(|r| local_to_monitor_rect(r, surf.strip_origin, surf.monitor))
-                        .unwrap_or_else(|| default_bottom_anchor(surf.monitor));
-                    genie.start_minimize_from_rect(
-                        surf.monitor,
-                        min_hwnd,
-                        cached_rect,
-                        icon_rect,
-                        true,
-                        config.window_animation.duration_ms,
-                        now,
-                    );
-                    needs_render = true;
-                }
-            }
-        }
+        let palette = build_palette(&config, system_is_light);
 
         // Incoming message flash alerts (QQ / WeChat / IM taskbar flash via HSHELL_FLASH).
         if config.notifications.enabled && !ev.flashed_hwnds.is_empty() {
@@ -645,24 +647,10 @@ pub fn run() -> Result<()> {
         if ev.windows_dirty {
             clear_windows_dirty();
             let (new_groups, new_focus) = enumerate_running_groups(own_pid);
-            let mut new_known: HashSet<usize> = HashSet::new();
-            let mut newly_opened: Option<(usize, AppKey, RECT)> = None;
 
             for g in &new_groups {
                 for &raw in &g.hwnds {
-                    new_known.insert(raw);
-                    let (title, rect_opt) = get_window_title_and_rect(raw);
-                    if let Some(r) = rect_opt {
-                        last_window_rects.insert(raw, r);
-                        if !known_hwnds.contains(&raw)
-                            && newly_opened.is_none()
-                            && !unsafe { IsIconic(HWND(raw as *mut _)) }.as_bool()
-                        {
-                            newly_opened = Some((raw, g.key.clone(), r));
-                        }
-                    }
-
-                    // Title unread-count parsing (e.g. `(3) 微信`, `QQ (12)`, `[5条新消息]`).
+                    let (title, _) = get_window_title_and_rect(raw);
                     if config.notifications.enabled
                         && Some(raw) != new_focus
                         && let Some(count) = parse_unread_count_from_title(&title)
@@ -687,9 +675,7 @@ pub fn run() -> Result<()> {
                     }
                 }
             }
-            known_hwnds = new_known;
 
-            // Clear alerts when the user focuses that app.
             if let Some(fh) = new_focus
                 && let Some(fg_group) = new_groups.iter().find(|g| g.hwnds.contains(&fh))
             {
@@ -699,33 +685,6 @@ pub fn run() -> Result<()> {
             groups = new_groups;
             focused_hwnd = new_focus;
             sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
-
-            // Silky macOS Finder open-zoom bloom for desktop folders and new windows!
-            if config.window_animation.enabled
-                && !genie.is_animating()
-                && let Some((new_hwnd, ref app_key, target_rect)) = newly_opened
-            {
-                let cur_mons: Vec<MonitorMetrics> = surfaces.iter().map(|s| s.monitor).collect();
-                let m_idx = monitor_index_for_hwnd(&cur_mons, HWND(new_hwnd as *mut _))
-                    .unwrap_or(cursor_mon_idx);
-                let surf = &surfaces[m_idx];
-                let mon = surf.monitor;
-                let origin_rect = if let Some(pt) = last_desktop_click
-                    .filter(|(_, t)| now.duration_since(*t) < Duration::from_millis(1800))
-                    .map(|(pt, _)| pt)
-                    && mon.contains_point(pt)
-                {
-                    let lx = (pt.0 - mon.left) as f32 / mon.scale;
-                    let ly = (pt.1 - mon.top) as f32 / mon.scale;
-                    RectF::new(lx - 32.0, ly - 32.0, 64.0, 64.0)
-                } else {
-                    surf.model
-                        .item_rect_by_key(app_key)
-                        .map(|r| local_to_monitor_rect(r, surf.strip_origin, mon))
-                        .unwrap_or_else(|| default_bottom_anchor(mon))
-                };
-                genie.start_open_zoom(mon, new_hwnd, origin_rect, target_rect, 220, now);
-            }
             needs_render = true;
         }
 
@@ -748,6 +707,7 @@ pub fn run() -> Result<()> {
 
                     if surf.model.items[pos].kind == DockItemKind::StartButton {
                         input_sim::send_win_key();
+                        enforce_native_taskbar_hidden();
                         surf.model.trigger_bounce(pos, BounceMode::Tap);
                     } else if surf.model.items[pos].is_running() {
                         let hwnds = surf.model.items[pos].window_handles.clone();
@@ -760,13 +720,12 @@ pub fn run() -> Result<()> {
                             && focused
                             && !unsafe { IsIconic(HWND(first_hwnd as *mut _)) }.as_bool()
                         {
-                            last_self_anim = Some((first_hwnd, now));
                             genie.start_minimize(
                                 surf.monitor,
                                 first_hwnd,
                                 icon_screen_rect,
                                 config.window_animation.duration_ms,
-                                now,
+                                &palette,
                             );
                         } else if config.window_animation.enabled
                             && unsafe { IsIconic(HWND(first_hwnd as *mut _)) }.as_bool()
@@ -776,7 +735,7 @@ pub fn run() -> Result<()> {
                                 first_hwnd,
                                 icon_screen_rect,
                                 config.window_animation.duration_ms,
-                                now,
+                                &palette,
                             );
                         } else {
                             activate_or_toggle_group(&hwnds, focused);
@@ -785,42 +744,102 @@ pub fn run() -> Result<()> {
                     } else {
                         let target = surf.model.items[pos].target.clone();
                         let args = surf.model.items[pos].args.clone();
-                        launch_app(&target, args.as_deref());
-                        surf.model.trigger_bounce(pos, BounceMode::Launch);
+                        let key_str = surf.model.items[pos].key.0.clone();
+                        if !activate_or_safely_launch(&groups, &key_str, &target, args.as_deref(), own_pid) {
+                            surf.model.trigger_bounce(pos, BounceMode::Launch);
+                        } else {
+                            surf.model.trigger_bounce(pos, BounceMode::Tap);
+                        }
                     }
                     needs_render = true;
                 }
             }
         }
 
-        // Handle Dock right clicks.
+        // Handle Dock right clicks (with Pin / Unpin / smooth CloseFade).
         if let Some((target_hwnd_raw, sx, sy)) = ev.right_click
-            && let Some(surf) = surfaces
+            && let Some(surf_idx) = surfaces
                 .iter()
-                .find(|s| s.dock_hwnd.0 as isize == target_hwnd_raw)
+                .position(|s| s.dock_hwnd.0 as isize == target_hwnd_raw)
         {
-            let local_x = (sx - surf.strip_origin.0) as f32 / surf.monitor.scale;
-            let local_y = (sy - surf.strip_origin.1) as f32 / surf.monitor.scale;
-            if let Some(layout_idx) = surf.model.last_frame().hit_test(local_x, local_y) {
-                let item_id = surf.model.last_frame().items[layout_idx].id;
-                if let Some(pos) = surf.model.items.iter().position(|i| i.id == item_id) {
+            let surf_mon = surfaces[surf_idx].monitor;
+            let surf_origin = surfaces[surf_idx].strip_origin;
+            let surf_hwnd = surfaces[surf_idx].dock_hwnd;
+            let local_x = (sx - surf_origin.0) as f32 / surf_mon.scale;
+            let local_y = (sy - surf_origin.1) as f32 / surf_mon.scale;
+            if let Some(layout_idx) = surfaces[surf_idx].model.last_frame().hit_test(local_x, local_y) {
+                let item_id = surfaces[surf_idx].model.last_frame().items[layout_idx].id;
+                let item_opt = surfaces[surf_idx]
+                    .model
+                    .items
+                    .iter()
+                    .find(|i| i.id == item_id)
+                    .map(|it| {
+                        (
+                            it.kind,
+                            it.key.0.clone(),
+                            it.label.clone(),
+                            it.pinned,
+                            it.window_handles.clone(),
+                            it.target.clone(),
+                            it.args.clone(),
+                            it.icon_override.clone(),
+                            it.focused,
+                        )
+                    });
+                if let Some((kind, key_str, label, pinned, hwnds, target, args, icon_ov, focused)) =
+                    item_opt
+                {
                     preview.hide_immediately();
-                    if surf.model.items[pos].kind == DockItemKind::StartButton {
+                    if kind == DockItemKind::StartButton {
                         input_sim::open_power_user_menu();
-                    } else {
-                        let hwnds = surf.model.items[pos].window_handles.clone();
-                        let target = surf.model.items[pos].target.clone();
-                        let args = surf.model.items[pos].args.clone();
-                        let focused = surf.model.items[pos].focused;
-                        handle_dock_item_context_menu(
-                            surf.dock_hwnd,
-                            sx,
-                            sy,
-                            &hwnds,
-                            focused,
-                            &target,
-                            args.as_deref(),
-                        );
+                        enforce_native_taskbar_hidden();
+                    } else if let Some(ctx_cmd) =
+                        show_dock_item_context_menu(surf_hwnd, sx, sy, &hwnds, &target, pinned)
+                    {
+                        match ctx_cmd {
+                            DOCK_CTX_FOCUS => activate_or_toggle_group(&hwnds, focused),
+                            DOCK_CTX_NEW => launch_app(&target, args.as_deref()),
+                            DOCK_CTX_CLOSE_ALL => {
+                                for (i, &raw) in hwnds.iter().enumerate() {
+                                    if i == 0 && config.window_animation.enabled {
+                                        genie.start_close(surf_mon, raw, &palette);
+                                    } else {
+                                        unsafe {
+                                            let _ = PostMessageW(
+                                                Some(HWND(raw as *mut _)),
+                                                WM_CLOSE,
+                                                WPARAM(0),
+                                                LPARAM(0),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            DOCK_CTX_PIN => {
+                                pin_app_to_config(
+                                    &mut config,
+                                    PinnedApp {
+                                        name: label,
+                                        target,
+                                        args,
+                                        icon: icon_ov,
+                                    },
+                                );
+                                effective_config = build_effective_config(&config);
+                                apply_config_to_surfaces(&mut surfaces, &effective_config);
+                                sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
+                                save_config_quiet(&config, &config_path);
+                            }
+                            DOCK_CTX_UNPIN => {
+                                unpin_key_from_config(&mut config, &key_str);
+                                effective_config = build_effective_config(&config);
+                                apply_config_to_surfaces(&mut surfaces, &effective_config);
+                                sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
+                                save_config_quiet(&config, &config_path);
+                            }
+                            _ => {}
+                        }
                     }
                     needs_render = true;
                 }
@@ -846,25 +865,26 @@ pub fn run() -> Result<()> {
                     }
                 }
                 CornerAction::LockScreen => input_sim::lock_workstation(),
-                CornerAction::StartMenu => input_sim::send_win_key(),
+                CornerAction::StartMenu => {
+                    input_sim::send_win_key();
+                    enforce_native_taskbar_hidden();
+                }
                 CornerAction::None => {}
             }
             needs_render = true;
         }
 
-        let palette = build_palette(&config, system_is_light);
-
-        // Compute top menubar notification alert summary & urgent toast state.
-        let top_alert_owned: Option<(String, String, bool)> = alerts.iter().max_by_key(|a| a.updated_at).map(|a| {
-            let label = if a.unread_count > 0 {
-                format!("{} · {}条", a.app_name, a.unread_count)
-            } else {
-                format!("{} · 新消息", a.app_name)
-            };
-            let urgent = now.duration_since(a.updated_at)
-                < Duration::from_secs(config.notifications.menubar_toast_secs as u64);
-            (a.key.0.clone(), label, urgent)
-        });
+        let top_alert_owned: Option<(String, String, bool)> =
+            alerts.iter().max_by_key(|a| a.updated_at).map(|a| {
+                let label = if a.unread_count > 0 {
+                    format!("{} · {}条", a.app_name, a.unread_count)
+                } else {
+                    format!("{} · 新消息", a.app_name)
+                };
+                let urgent = now.duration_since(a.updated_at)
+                    < Duration::from_secs(config.notifications.menubar_toast_secs as u64);
+                (a.key.0.clone(), label, urgent)
+            });
         let top_alert_ref = top_alert_owned
             .as_ref()
             .map(|(k, l, u)| (k.as_str(), l.as_str(), *u));
@@ -901,7 +921,7 @@ pub fn run() -> Result<()> {
                 in_fs,
                 has_max,
                 cursor_phys,
-                is_desktop_icons_hidden(),
+                config.widgets.hide_desktop_icons,
                 usb_drives.len(),
                 top_alert_ref,
                 control_center.is_open(),
@@ -957,13 +977,12 @@ pub fn run() -> Result<()> {
         }
         needs_render = false;
 
-        // Handle menu bar actions after releasing mutable borrow on `surfaces`.
         if let Some((idx, mb_act)) = pending_mb_action {
             let mon = surfaces[idx].monitor;
             let final_act = if matches!(mb_act, MenuBarAction::OpenSystemMenu) {
                 surfaces[idx].menubar.show_system_menu(
                     is_native_taskbar_hidden(),
-                    is_desktop_icons_hidden(),
+                    config.widgets.hide_desktop_icons,
                     config.widgets.enabled,
                 )
             } else {
@@ -986,7 +1005,7 @@ pub fn run() -> Result<()> {
                         control_center.toggle(mon, config.menubar.height, now);
                     }
                     MenuBarAction::FocusNotification(key_str) => {
-                        focus_alert(&mut alerts, &mut surfaces, &AppKey(key_str));
+                        focus_alert(&mut alerts, &mut surfaces, &AppKey(key_str), own_pid);
                     }
                     MenuBarAction::ToggleNativeTaskbar => {
                         set_native_taskbar_hidden(
@@ -995,19 +1014,20 @@ pub fn run() -> Result<()> {
                         );
                     }
                     MenuBarAction::ToggleDesktopIcons => {
-                        let next = !is_desktop_icons_hidden();
-                        set_desktop_icons_hidden(next);
-                        config.widgets.hide_desktop_icons = next;
-                        apply_config_to_surfaces(&mut surfaces, &config);
+                        config.widgets.hide_desktop_icons = !config.widgets.hide_desktop_icons;
+                        sync_desktop_icon_mode(&config);
+                        effective_config = build_effective_config(&config);
+                        apply_config_to_surfaces(&mut surfaces, &effective_config);
                         save_config_quiet(&config, &config_path);
                     }
                     MenuBarAction::ToggleWidget => {
                         config.widgets.enabled = !config.widgets.enabled;
-                        apply_config_to_surfaces(&mut surfaces, &config);
+                        effective_config = build_effective_config(&config);
+                        apply_config_to_surfaces(&mut surfaces, &effective_config);
                         save_config_quiet(&config, &config_path);
                     }
                     MenuBarAction::ReloadConfig => {
-                        if let Some(new_cfg) = reload_config(
+                        if let Some((new_base, new_eff)) = reload_config(
                             host_hwnd,
                             &config_path,
                             &gfx,
@@ -1018,10 +1038,12 @@ pub fn run() -> Result<()> {
                             &mut genie,
                             &mut spotlight,
                             &mut control_center,
+                            &mut mac_desktop,
                             &mut widget,
                             &mut icons,
                         ) {
-                            config = new_cfg;
+                            config = new_base;
+                            effective_config = new_eff;
                             sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
                         }
                     }
@@ -1035,14 +1057,14 @@ pub fn run() -> Result<()> {
             }
         }
 
-        // Control Center tick.
+        // Control Center tick (single-instance safe activation for QQ / WeChat / Steam / etc.).
         let (cc_anim, cc_action) = control_center.tick(
             dt,
             now,
             &usb_drives,
             &bg_apps,
             &alerts,
-            is_desktop_icons_hidden(),
+            config.widgets.hide_desktop_icons,
             is_native_taskbar_hidden(),
             &palette,
         );
@@ -1051,10 +1073,10 @@ pub fn run() -> Result<()> {
                 ControlCenterAction::OpenQuickSettings => input_sim::open_quick_settings(),
                 ControlCenterAction::OpenSystemTray => input_sim::open_system_tray_overflow(),
                 ControlCenterAction::ToggleDesktopIcons => {
-                    let next = !is_desktop_icons_hidden();
-                    set_desktop_icons_hidden(next);
-                    config.widgets.hide_desktop_icons = next;
-                    apply_config_to_surfaces(&mut surfaces, &config);
+                    config.widgets.hide_desktop_icons = !config.widgets.hide_desktop_icons;
+                    sync_desktop_icon_mode(&config);
+                    effective_config = build_effective_config(&config);
+                    apply_config_to_surfaces(&mut surfaces, &effective_config);
                     save_config_quiet(&config, &config_path);
                 }
                 ControlCenterAction::ToggleNativeTaskbar => {
@@ -1075,24 +1097,76 @@ pub fn run() -> Result<()> {
                 },
                 ControlCenterAction::OpenSafeRemoveDialog => input_sim::open_safe_remove_hardware(),
                 ControlCenterAction::ActivateBackgroundApp { exe_path, exe_name } => {
-                    if let Some(g) = groups.iter().find(|g| g.key.0 == exe_name) {
-                        activate_or_toggle_group(&g.hwnds, false);
-                    } else if !exe_path.is_empty() {
-                        launch_app(&exe_path, None);
-                    }
+                    activate_or_safely_launch(&groups, &exe_name, &exe_path, None, own_pid);
                 }
                 ControlCenterAction::FocusNotification(key) => {
-                    focus_alert(&mut alerts, &mut surfaces, &key);
+                    focus_alert(&mut alerts, &mut surfaces, &key, own_pid);
                 }
             }
             needs_render = true;
         }
 
-        // Desktop Widget tick (primary monitor).
+        // Apple Desktop Icons tick (wallpaper layer).
+        let (desk_anim, desk_action) = mac_desktop.tick(
+            dt,
+            now,
+            config.widgets.apple_desktop_icons && !config.widgets.hide_desktop_icons,
+            &mut icons,
+        );
+        if let Some(d_act) = desk_action {
+            match d_act {
+                DesktopAction::LaunchItem {
+                    path,
+                    target_path,
+                    args,
+                    is_folder,
+                    icon_screen_rect,
+                    bitmap,
+                    is_full_bleed,
+                } => {
+                    if config.window_animation.enabled {
+                        genie.start_icon_launch_burst(
+                            surfaces[0].monitor,
+                            icon_screen_rect,
+                            is_folder,
+                            bitmap,
+                            is_full_bleed,
+                        );
+                    }
+                    let key_lower = AppKey::from_target(&target_path).0;
+                    if !is_folder && !key_lower.is_empty() && !key_lower.ends_with(".lnk") {
+                        activate_or_safely_launch(&groups, &key_lower, &path, args.as_deref(), own_pid);
+                    } else {
+                        launch_app(&path, None);
+                    }
+                }
+                DesktopAction::PinToDock(pinned) => {
+                    pin_app_to_config(&mut config, pinned);
+                    effective_config = build_effective_config(&config);
+                    apply_config_to_surfaces(&mut surfaces, &effective_config);
+                    sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
+                    save_config_quiet(&config, &config_path);
+                }
+                DesktopAction::ToggleHideIcons => {
+                    config.widgets.hide_desktop_icons = !config.widgets.hide_desktop_icons;
+                    sync_desktop_icon_mode(&config);
+                    save_config_quiet(&config, &config_path);
+                }
+                DesktopAction::SwitchToNativeDesktop => {
+                    config.widgets.apple_desktop_icons = false;
+                    sync_desktop_icon_mode(&config);
+                    save_config_quiet(&config, &config_path);
+                }
+            }
+            needs_render = true;
+        }
+
+        // Desktop Widget tick (primary monitor wallpaper layer).
         if let Some((wx, wy)) = widget.tick(&config.widgets, &palette, theme_changed) {
             config.widgets.x = Some(wx);
             config.widgets.y = Some(wy);
-            apply_config_to_surfaces(&mut surfaces, &config);
+            effective_config = build_effective_config(&config);
+            apply_config_to_surfaces(&mut surfaces, &effective_config);
             save_config_quiet(&config, &config_path);
         }
 
@@ -1122,7 +1196,7 @@ pub fn run() -> Result<()> {
                             target_raw,
                             anchor,
                             config.window_animation.duration_ms,
-                            now,
+                            &palette,
                         );
                     } else {
                         activate_or_toggle_group(&[target_raw], false);
@@ -1140,19 +1214,20 @@ pub fn run() -> Result<()> {
                         );
                     }
                     SystemCommand::ToggleDesktopIcons => {
-                        let next = !is_desktop_icons_hidden();
-                        set_desktop_icons_hidden(next);
-                        config.widgets.hide_desktop_icons = next;
-                        apply_config_to_surfaces(&mut surfaces, &config);
+                        config.widgets.hide_desktop_icons = !config.widgets.hide_desktop_icons;
+                        sync_desktop_icon_mode(&config);
+                        effective_config = build_effective_config(&config);
+                        apply_config_to_surfaces(&mut surfaces, &effective_config);
                         save_config_quiet(&config, &config_path);
                     }
                     SystemCommand::ToggleWidget => {
                         config.widgets.enabled = !config.widgets.enabled;
-                        apply_config_to_surfaces(&mut surfaces, &config);
+                        effective_config = build_effective_config(&config);
+                        apply_config_to_surfaces(&mut surfaces, &effective_config);
                         save_config_quiet(&config, &config_path);
                     }
                     SystemCommand::ReloadConfig => {
-                        if let Some(new_cfg) = reload_config(
+                        if let Some((new_base, new_eff)) = reload_config(
                             host_hwnd,
                             &config_path,
                             &gfx,
@@ -1163,10 +1238,12 @@ pub fn run() -> Result<()> {
                             &mut genie,
                             &mut spotlight,
                             &mut control_center,
+                            &mut mac_desktop,
                             &mut widget,
                             &mut icons,
                         ) {
-                            config = new_cfg;
+                            config = new_base;
+                            effective_config = new_eff;
                             sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
                         }
                     }
@@ -1177,7 +1254,7 @@ pub fn run() -> Result<()> {
             needs_render = true;
         }
 
-        // Hover live window thumbnail preview tick (routed to the hovered monitor).
+        // Hover live window thumbnail preview tick.
         let pv_arg = if let Some((mon, id, ref hwnds, rect)) = hovered_dock_info {
             preview.ensure_monitor(mon);
             Some((id, hwnds.as_slice(), rect))
@@ -1187,7 +1264,10 @@ pub fn run() -> Result<()> {
         let (preview_anim, preview_action) = preview.tick(
             dt,
             now,
-            config.preview.enabled && !spotlight.is_open() && !control_center.is_open() && !genie.is_animating(),
+            config.preview.enabled
+                && !spotlight.is_open()
+                && !control_center.is_open()
+                && !genie.is_animating(),
             config.preview.hover_delay_ms,
             pv_arg,
             cursor_phys,
@@ -1211,29 +1291,48 @@ pub fn run() -> Result<()> {
                             target_raw,
                             anchor_rect,
                             config.window_animation.duration_ms,
-                            now,
+                            &palette,
                         );
                     } else {
                         activate_or_toggle_group(&[target_raw], false);
                     }
                 }
-                PreviewAction::ClosedWindow => {
+                PreviewAction::CloseWindow { hwnd: target_raw } => {
+                    if config.window_animation.enabled {
+                        let mons: Vec<MonitorMetrics> = surfaces.iter().map(|s| s.monitor).collect();
+                        let m_idx = monitor_index_for_hwnd(&mons, HWND(target_raw as *mut _))
+                            .unwrap_or(0);
+                        genie.start_close(surfaces[m_idx].monitor, target_raw, &palette);
+                    } else {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(target_raw as *mut _)),
+                                WM_CLOSE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
                     PENDING_EVENTS.with(|c| c.borrow_mut().windows_dirty = true);
                 }
             }
             needs_render = true;
         }
 
-        // GPU device lost recovery across shared GraphicsCore and all monitors.
+        // GPU device lost recovery across shared GraphicsCore and all surfaces.
         if device_lost {
             let dispatcher = gfx.clone_dispatcher();
             icons.clear();
             if let Ok(new_gfx) = GraphicsCore::new(Some(dispatcher)) {
                 gfx = new_gfx;
                 let mons = enumerate_all_monitors();
-                if let Ok(rebuilt) =
-                    build_monitor_surfaces(&gfx, hinstance.into(), dock_class, &mons, &config)
-                {
+                if let Ok(rebuilt) = build_monitor_surfaces(
+                    &gfx,
+                    hinstance.into(),
+                    dock_class,
+                    &mons,
+                    &effective_config,
+                ) {
                     surfaces = rebuilt;
                     sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
                     let pm = surfaces[0].monitor;
@@ -1248,6 +1347,16 @@ pub fn run() -> Result<()> {
                     }
                     if let Ok(cc) = ControlCenterPopup::new(&gfx, hinstance.into(), pm) {
                         control_center = cc;
+                    }
+                    if let Ok(md) = MacDesktopIcons::new(
+                        &gfx,
+                        hinstance.into(),
+                        pm,
+                        config.widgets.apple_desktop_icons && !config.widgets.hide_desktop_icons,
+                        config.menubar.height,
+                        dock_safe_height(&config),
+                    ) {
+                        mac_desktop = md;
                     }
                     if let Ok(wg) = DesktopWidget::new(
                         &gfx,
@@ -1270,6 +1379,7 @@ pub fn run() -> Result<()> {
             || genie_anim
             || spot_anim
             || cc_anim
+            || desk_anim
             || any_interactive;
 
         if animating {
@@ -1289,23 +1399,76 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+/// Restores already-running visible or tray-hidden apps (QQ/WeChat/Steam/etc.) without
+/// spawning duplicate instances; falls back to launching only if not already running.
+/// Returns `true` if an existing window was activated, `false` if launched/tray opened.
+fn activate_or_safely_launch(
+    groups: &[RunningWindowGroup],
+    exe_name_lower: &str,
+    exe_path: &str,
+    args: Option<&str>,
+    own_pid: u32,
+) -> bool {
+    if let Some(g) = groups.iter().find(|g| g.key.0 == exe_name_lower) {
+        activate_or_toggle_group(&g.hwnds, false);
+        return true;
+    }
+    if !exe_name_lower.is_empty() && activate_running_app_by_exe(exe_name_lower, own_pid) {
+        return true;
+    }
+    if is_multi_instance_risk_im(exe_name_lower) && is_process_running_by_exe(exe_name_lower) {
+        // Avoid spawning a second QQ/WeChat login window when already running in tray.
+        input_sim::open_system_tray_overflow();
+        return true;
+    }
+    if !exe_path.is_empty() {
+        launch_app(exe_path, args);
+    }
+    false
+}
+
+fn pin_app_to_config(config: &mut DockConfig, pinned: PinnedApp) {
+    let key = AppKey::from_target(&pinned.target).0;
+    config.unpinned_keys.retain(|k| !k.eq_ignore_ascii_case(&key));
+    if !config
+        .pinned
+        .iter()
+        .any(|p| AppKey::from_target(&p.target).0 == key)
+    {
+        config.pinned.push(pinned);
+    }
+}
+
+fn unpin_key_from_config(config: &mut DockConfig, key_lower: &str) {
+    config
+        .pinned
+        .retain(|p| !AppKey::from_target(&p.target).0.eq_ignore_ascii_case(key_lower));
+    if !config
+        .unpinned_keys
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(key_lower))
+    {
+        config.unpinned_keys.push(key_lower.to_string());
+    }
+}
+
 fn build_monitor_surfaces(
     gfx: &GraphicsCore,
     hinstance: HINSTANCE,
     dock_class: PCWSTR,
     monitors: &[MonitorMetrics],
-    config: &DockConfig,
+    effective_config: &DockConfig,
 ) -> Result<Vec<MonitorSurface>> {
     let mut out = Vec::with_capacity(monitors.len());
     for &mon in monitors {
-        out.push(MonitorSurface::new(gfx, hinstance, dock_class, mon, config)?);
+        out.push(MonitorSurface::new(gfx, hinstance, dock_class, mon, effective_config)?);
     }
     Ok(out)
 }
 
-fn apply_config_to_surfaces(surfaces: &mut [MonitorSurface], config: &DockConfig) {
+fn apply_config_to_surfaces(surfaces: &mut [MonitorSurface], effective_config: &DockConfig) {
     for surf in surfaces {
-        surf.model.set_config(config.clone());
+        surf.model.set_config(effective_config.clone());
     }
 }
 
@@ -1378,22 +1541,29 @@ fn maybe_bounce_for_alert(
     }
 }
 
-fn focus_alert(alerts: &mut Vec<NotificationAlert>, surfaces: &mut [MonitorSurface], key: &AppKey) {
-    let alert_opt = alerts.iter().position(|a| a.key == *key).map(|i| alerts.remove(i));
+fn focus_alert(
+    alerts: &mut Vec<NotificationAlert>,
+    surfaces: &mut [MonitorSurface],
+    key: &AppKey,
+    own_pid: u32,
+) {
+    let alert_opt = alerts
+        .iter()
+        .position(|a| a.key == *key)
+        .map(|i| alerts.remove(i));
     for surf in surfaces {
         surf.model.clear_unread_badge(key);
     }
     if let Some(alert) = alert_opt {
         if let Some(hwnd_raw) = alert.hwnd {
-            let h = HWND(hwnd_raw as *mut _);
-            unsafe {
-                if IsIconic(h).as_bool() {
-                    let _ = ShowWindow(h, SW_RESTORE);
-                } else {
-                    let _ = ShowWindow(h, SW_SHOW);
-                }
-                let _ = SetForegroundWindow(h);
-            }
+            force_activate_window(HWND(hwnd_raw as *mut _));
+            return;
+        }
+        if activate_running_app_by_exe(&alert.key.0, own_pid) {
+            return;
+        }
+        if is_multi_instance_risk_im(&alert.key.0) && is_process_running_by_exe(&alert.key.0) {
+            input_sim::open_system_tray_overflow();
         } else if !alert.exe_path.is_empty() {
             launch_app(&alert.exe_path, None);
         }
@@ -1412,18 +1582,19 @@ fn reload_config(
     genie: &mut GenieAnimator,
     spotlight: &mut SpotlightModal,
     control_center: &mut ControlCenterPopup,
+    mac_desktop: &mut MacDesktopIcons,
     widget: &mut DesktopWidget,
     icons: &mut IconCache,
-) -> Option<DockConfig> {
+) -> Option<(DockConfig, DockConfig)> {
     let content = std::fs::read_to_string(config_path).ok()?;
     let new_cfg = DockConfig::from_toml_str(&content).ok()?;
+    let new_eff = build_effective_config(&new_cfg);
 
     set_native_taskbar_hidden(
         new_cfg.behavior.hide_native_taskbar,
         new_cfg.behavior.expand_work_area,
     );
-    set_os_window_animation_disabled(new_cfg.behavior.disable_os_window_anim);
-    set_desktop_icons_hidden(new_cfg.widgets.hide_desktop_icons);
+    sync_desktop_icon_mode(&new_cfg);
 
     let spotlight_hotkey = new_cfg.spotlight.enabled && new_cfg.spotlight.hotkey_alt_space;
     unsafe {
@@ -1440,13 +1611,15 @@ fn reload_config(
 
     let monitors = enumerate_all_monitors();
     if monitors.len() != surfaces.len() {
-        if let Ok(rebuilt) = build_monitor_surfaces(gfx, hinstance, dock_class, &monitors, &new_cfg) {
+        if let Ok(rebuilt) =
+            build_monitor_surfaces(gfx, hinstance, dock_class, &monitors, &new_eff)
+        {
             *surfaces = rebuilt;
         }
     } else {
         for (surf, mon) in surfaces.iter_mut().zip(monitors.iter()) {
             surf.monitor = *mon;
-            surf.model.set_config(new_cfg.clone());
+            surf.model.set_config(new_eff.clone());
             surf.model.set_monitor_logical_size(mon.logical_size());
             surf.update_geometry();
         }
@@ -1457,29 +1630,33 @@ fn reload_config(
     spotlight.invalidate_app_cache();
     spotlight.set_monitor(pm);
     control_center.set_monitor(pm);
+    mac_desktop.update_layout(pm, new_cfg.menubar.height, dock_safe_height(&new_cfg));
     widget.update_layout(pm, &new_cfg.widgets, new_cfg.menubar.height);
     icons.clear();
-    Some(new_cfg)
+    Some((new_cfg, new_eff))
 }
 
-fn handle_dock_item_context_menu(
+fn show_dock_item_context_menu(
     hwnd: HWND,
     sx: i32,
     sy: i32,
     hwnds: &[usize],
-    focused: bool,
     target: &str,
-    args: Option<&str>,
-) {
-    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
-        return;
-    };
+    pinned: bool,
+) -> Option<usize> {
+    let menu = unsafe { CreatePopupMenu() }.ok()?;
     unsafe {
         if !hwnds.is_empty() {
             let _ = AppendMenuW(menu, MF_STRING, DOCK_CTX_FOCUS, w!("切换到窗口"));
         }
         if !target.is_empty() {
             let _ = AppendMenuW(menu, MF_STRING, DOCK_CTX_NEW, w!("打开新窗口"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            if pinned {
+                let _ = AppendMenuW(menu, MF_STRING, DOCK_CTX_UNPIN, w!("从 Dock 取消固定"));
+            } else {
+                let _ = AppendMenuW(menu, MF_STRING, DOCK_CTX_PIN, w!("固定到 Dock"));
+            }
         }
         if !hwnds.is_empty() {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -1496,16 +1673,7 @@ fn handle_dock_item_context_menu(
             None,
         );
         let _ = DestroyMenu(menu);
-        match cmd.0 as usize {
-            DOCK_CTX_FOCUS => activate_or_toggle_group(hwnds, focused),
-            DOCK_CTX_NEW => launch_app(target, args),
-            DOCK_CTX_CLOSE_ALL => {
-                for &raw in hwnds {
-                    let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
-            }
-            _ => {}
-        }
+        (cmd.0 > 0).then_some(cmd.0 as usize)
     }
 }
 
@@ -1625,7 +1793,11 @@ unsafe extern "system" fn host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let shell_msg = PENDING_EVENTS.with(|c| c.borrow().shell_hook_msg);
+    let (shell_msg, tb_created_msg) =
+        PENDING_EVENTS.with(|c| {
+            let e = c.borrow();
+            (e.shell_hook_msg, e.taskbar_created_msg)
+        });
     if shell_msg != 0 && msg == shell_msg {
         if wparam.0 == HSHELL_FLASH && lparam.0 != 0 {
             PENDING_EVENTS.with(|c| c.borrow_mut().flashed_hwnds.push(lparam.0 as usize));
@@ -1633,16 +1805,13 @@ unsafe extern "system" fn host_wnd_proc(
         PENDING_EVENTS.with(|c| c.borrow_mut().windows_dirty = true);
         return LRESULT(0);
     }
+    if tb_created_msg != 0 && msg == tb_created_msg {
+        PENDING_EVENTS.with(|c| c.borrow_mut().taskbar_created = true);
+        return LRESULT(0);
+    }
 
     match msg {
         WM_APP_WINDOWS_CHANGED => {
-            PENDING_EVENTS.with(|c| c.borrow_mut().windows_dirty = true);
-            LRESULT(0)
-        }
-        WM_APP_WINDOW_MINIMIZED => {
-            if wparam.0 != 0 {
-                PENDING_EVENTS.with(|c| c.borrow_mut().minimized_hwnds.push(wparam.0));
-            }
             PENDING_EVENTS.with(|c| c.borrow_mut().windows_dirty = true);
             LRESULT(0)
         }

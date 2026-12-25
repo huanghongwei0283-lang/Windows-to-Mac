@@ -1,22 +1,29 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use dock_core::{AppKey, RunningWindowGroup};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW,
-    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, OBJID_WINDOW,
-    PostMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, WM_APP,
+    AllowSetForegroundWindow, BringWindowToTop, CHILDID_SELF, EnumChildWindows, EnumWindows,
+    GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, OBJID_WINDOW, PostMessageW, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, WINDOWPLACEMENT, WM_APP,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
+
+use crate::win_util::from_wide_slice;
 
 pub const WM_APP_WINDOWS_CHANGED: u32 = WM_APP + 20;
 pub const WM_APP_WINDOW_MINIMIZED: u32 = WM_APP + 21;
@@ -25,11 +32,23 @@ const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
 const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
 const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
 const EVENT_OBJECT_CREATE: u32 = 0x8000;
+const EVENT_OBJECT_SHOW: u32 = 0x8002;
 const EVENT_OBJECT_HIDE: u32 = 0x8003;
 const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
 
 static NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
 static WINDOWS_DIRTY: AtomicBool = AtomicBool::new(false);
+
+struct OwnedHandle(HANDLE);
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
 
 pub fn clear_windows_dirty() {
     WINDOWS_DIRTY.store(false, Ordering::SeqCst);
@@ -105,6 +124,14 @@ unsafe extern "system" fn win_event_proc(
     }
     if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
         return;
+    }
+    // Zero-flash guard: instantly re-cloak Explorer's taskbar whenever Windows attempts to show it.
+    if event == EVENT_OBJECT_SHOW && crate::taskbar::is_native_taskbar_hidden() {
+        let cls = window_class_name(hwnd);
+        if cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" {
+            crate::taskbar::rehide_taskbar_hwnd_if_needed(hwnd);
+            return;
+        }
     }
     if event == EVENT_SYSTEM_MINIMIZESTART {
         let target = NOTIFY_HWND.load(Ordering::SeqCst);
@@ -185,12 +212,201 @@ pub fn query_hwnd_exe_and_title(hwnd: HWND) -> Option<(String, String)> {
     Some((exe_path, label))
 }
 
-pub fn is_desktop_window(hwnd: HWND) -> bool {
+/// Brings a visible or tray-hidden window reliably to the foreground across processes.
+pub fn force_activate_window(hwnd: HWND) {
     if hwnd.is_invalid() {
+        return;
+    }
+    let target_pid = window_pid(hwnd);
+    unsafe {
+        let _ = AllowSetForegroundWindow(target_pid);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+
+        // Fallback when Windows foreground lock blocks activating a tray-hidden IM window.
+        let fg = GetForegroundWindow();
+        if fg != hwnd && !fg.is_invalid() {
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = GetWindowThreadProcessId(fg, None);
+            if fg_tid != 0 && fg_tid != cur_tid {
+                let attached = AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                if attached {
+                    let _ = AttachThreadInput(cur_tid, fg_tid, false);
+                }
+            }
+        }
+    }
+}
+
+fn collect_pids_by_exe(exe_name_lower: &str) -> HashSet<u32> {
+    let mut pids = HashSet::new();
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return pids;
+    };
+    let _guard = OwnedHandle(snap);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snap, &mut entry) }.is_err() {
+        return pids;
+    }
+    loop {
+        let name = from_wide_slice(&entry.szExeFile).to_ascii_lowercase();
+        if name == exe_name_lower {
+            pids.insert(entry.th32ProcessID);
+        }
+        if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+            break;
+        }
+    }
+    pids
+}
+
+pub fn is_process_running_by_exe(exe_name_lower: &str) -> bool {
+    !collect_pids_by_exe(exe_name_lower).is_empty()
+}
+
+pub fn is_multi_instance_risk_im(exe_name_lower: &str) -> bool {
+    matches!(
+        exe_name_lower,
+        "wechat.exe" | "weixin.exe" | "qq.exe" | "tim.exe"
+    )
+}
+
+struct HiddenSearchCtx {
+    pids: HashSet<u32>,
+    own_pid: u32,
+    best_hwnd: Option<HWND>,
+    best_score: i32,
+}
+
+/// Searches ALL top-level windows (including hidden tray-resident windows!) across
+/// every PID matching `exe_name_lower` and activates the main application window.
+pub fn activate_running_app_by_exe(exe_name_lower: &str, own_pid: u32) -> bool {
+    let pids = collect_pids_by_exe(exe_name_lower);
+    if pids.is_empty() {
         return false;
     }
+    let mut ctx = HiddenSearchCtx {
+        pids,
+        own_pid,
+        best_hwnd: None,
+        best_score: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_hidden_app_window_proc),
+            LPARAM((&mut ctx as *mut HiddenSearchCtx) as isize),
+        );
+    }
+    if let Some(best) = ctx.best_hwnd {
+        force_activate_window(best);
+        true
+    } else {
+        false
+    }
+}
+
+unsafe extern "system" fn enum_hidden_app_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = unsafe { &mut *(lparam.0 as *mut HiddenSearchCtx) };
+    if hwnd.is_invalid() {
+        return BOOL(1);
+    }
+    let pid = window_pid(hwnd);
+    if pid == ctx.own_pid || !ctx.pids.contains(&pid) {
+        return BOOL(1);
+    }
+
     let cls = window_class_name(hwnd);
-    matches!(cls.as_str(), "Progman" | "WorkerW")
+    if matches!(
+        cls.as_str(),
+        "IME"
+            | "MSCTFIME UI"
+            | "Default IME"
+            | "GDI+ Hook Window Class"
+            | "CicMarshalWndClass"
+            | "OleMainThreadWndClass"
+            | "tooltips_class32"
+            | "TrayNotifyWnd"
+            | "DummyDWMListenerWindow"
+            | "Chrome_MessageWindow"
+            | "Chrome_SystemMessageWindow"
+            | "EdgeUiInputWndClass"
+            | "Qt5TrayIconMessageWindowClass"
+            | "Qt6TrayIconMessageWindowClass"
+    ) {
+        return BOOL(1);
+    }
+
+    let title = window_title(hwnd);
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    let (norm_w, norm_h) = if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
+        (
+            wp.rcNormalPosition.right - wp.rcNormalPosition.left,
+            wp.rcNormalPosition.bottom - wp.rcNormalPosition.top,
+        )
+    } else {
+        (0, 0)
+    };
+    let is_normal_size = norm_w >= 240 && norm_h >= 180;
+
+    let known_main_class = matches!(
+        cls.as_str(),
+        "WeChatMainWndForPC"
+            | "TXGuiFoundation"
+            | "OrpheusBrowserHost"
+            | "vguiPopupWindow"
+            | "SDL_app"
+            | "DingTalk"
+            | "StandardFrame"
+    ) || (cls.starts_with("Qt")
+        && cls.ends_with("QWindowIcon")
+        && (!title.is_empty() || is_normal_size))
+        || (cls == "Chrome_WidgetWin_1" && !title.is_empty() && is_normal_size);
+
+    let mut score: i32 = 0;
+    if known_main_class {
+        score += 1000;
+    }
+    if matches!(
+        title.as_str(),
+        "微信" | "Weixin" | "WeChat" | "QQ" | "TIM" | "钉钉" | "飞书" | "Steam" | "网易云音乐"
+    ) {
+        score += 400;
+    }
+    if !title.is_empty() {
+        score += 200;
+    }
+    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        score += 150;
+    }
+    if is_normal_size {
+        score += 100;
+    }
+
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    let is_tool = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+    let owner = unsafe { GetWindow(hwnd, GW_OWNER) }.unwrap_or_default();
+    if (!owner.is_invalid() || is_tool) && !known_main_class {
+        score -= 500;
+    }
+
+    if score > ctx.best_score {
+        ctx.best_score = score;
+        ctx.best_hwnd = Some(hwnd);
+    }
+    BOOL(1)
 }
 
 unsafe extern "system" fn enum_top_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -419,12 +635,7 @@ pub fn activate_or_toggle_group(hwnds: &[usize], currently_focused: bool) {
             if currently_focused && !IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
             } else {
-                if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                } else {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                }
-                let _ = SetForegroundWindow(hwnd);
+                force_activate_window(hwnd);
             }
         }
         return;
@@ -441,15 +652,7 @@ pub fn activate_or_toggle_group(hwnds: &[usize], currently_focused: bool) {
         first
     };
 
-    let hwnd = HWND(target_raw as *mut _);
-    unsafe {
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-        }
-        let _ = SetForegroundWindow(hwnd);
-    }
+    force_activate_window(HWND(target_raw as *mut _));
 }
 
 pub fn launch_app(target: &str, args: Option<&str>) {
