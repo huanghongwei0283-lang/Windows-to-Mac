@@ -202,7 +202,7 @@ impl Default for WindowAnimationConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            duration_ms: 260,
+            duration_ms: 210,
         }
     }
 }
@@ -240,7 +240,7 @@ impl Default for HotCornersConfig {
             enabled: true,
             dwell_ms: 180,
             top_left: CornerAction::MissionControl,
-            top_right: CornerAction::Spotlight,
+            top_right: CornerAction::None,
             bottom_left: CornerAction::None,
             bottom_right: CornerAction::ShowDesktop,
         }
@@ -577,5 +577,7 @@ dwell_ms = 9999
         assert!(cfg.behavior.hide_native_taskbar);
         assert!(cfg.behavior.show_start_button);
         assert!(!cfg.behavior.auto_hide);
+        assert_eq!(cfg.hot_corners.top_right, CornerAction::None);
+        assert_eq!(cfg.window_animation.duration_ms, 210);
     }
 }

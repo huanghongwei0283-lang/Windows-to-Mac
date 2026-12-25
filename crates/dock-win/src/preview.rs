@@ -19,15 +19,15 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowTextLengthW,
-    GetWindowTextW, HWND_TOPMOST, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WNDCLASSW, WS_EX_NOACTIVATE,
+    GetWindowTextW, HWND_TOPMOST, IDC_ARROW, LoadCursorW, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WNDCLASSW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{BOOL, Result, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 use windows_numerics::Vector2;
 
 use crate::compositor::{make_brush, make_vertical_gradient};
-use crate::graphics::{GlassSurface, GraphicsCore};
+use crate::graphics::{GlassSurface, GraphicsCore, best_ui_font_family};
 use crate::win_util::MonitorMetrics;
 
 const CARD_W: f32 = 214.0;
@@ -84,6 +84,7 @@ impl WindowPreviewPopup {
             lpfnWndProc: Some(preview_wnd_proc),
             hInstance: hinstance,
             lpszClassName: class_name,
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
             ..Default::default()
         };
         unsafe {
@@ -111,9 +112,10 @@ impl WindowPreviewPopup {
 
         let surface = GlassSurface::new(core, hwnd, init_w as u32, init_h as u32, monitor.scale)?;
 
+        let ui_font = HSTRING::from(best_ui_font_family(core));
         let title_format = unsafe {
             core.dwrite_factory.CreateTextFormat(
-                w!("Microsoft YaHei UI"),
+                PCWSTR(ui_font.as_ptr()),
                 None,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_FONT_STYLE_NORMAL,

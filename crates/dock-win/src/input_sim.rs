@@ -6,7 +6,7 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_A,
-    VK_B, VK_D, VK_I, VK_LWIN, VK_TAB, VK_X,
+    VK_B, VK_D, VK_I, VK_LWIN, VK_SPACE, VK_TAB, VK_X,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
@@ -74,6 +74,13 @@ pub fn open_quick_settings() {
 
 pub fn open_system_tray_overflow() {
     send_win_combo(VK_B);
+}
+
+pub fn send_space_key() {
+    let inputs = [key_input(VK_SPACE, false), key_input(VK_SPACE, true)];
+    unsafe {
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
 }
 
 pub fn open_safe_remove_hardware() {

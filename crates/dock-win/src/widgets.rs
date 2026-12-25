@@ -1,5 +1,5 @@
 use dock_core::{CalendarMonth, DockPalette, WidgetConfig, weekday_zh_full};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
@@ -12,16 +12,17 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_BOTTOM, RegisterClassW,
-    SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSIZE, SetWindowPos, ShowWindow, WINDOWPOS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_BOTTOM, IDC_ARROW,
+    LoadCursorW, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSIZE,
+    SetWindowPos, ShowWindow, WINDOWPOS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
-use windows::core::{Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 use windows_numerics::Vector2;
 
 use crate::compositor::{make_brush, make_vertical_gradient};
-use crate::graphics::{GlassSurface, GraphicsCore};
+use crate::graphics::{GlassSurface, GraphicsCore, best_ui_font_family};
 use crate::win_util::MonitorMetrics;
 
 const WIDGET_W: f32 = 256.0;
@@ -69,6 +70,7 @@ impl DesktopWidget {
             lpfnWndProc: Some(widget_wnd_proc),
             hInstance: hinstance,
             lpszClassName: class_name,
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
             ..Default::default()
         };
         unsafe {
@@ -145,6 +147,20 @@ impl DesktopWidget {
             visible: config.enabled,
             last_minute_key: u32::MAX,
             last_theme_light: true,
+        })
+    }
+
+    pub fn screen_rect_phys(&self) -> Option<RECT> {
+        if !self.visible {
+            return None;
+        }
+        let w_px = (WIDGET_W * self.monitor.scale).ceil() as i32;
+        let h_px = (WIDGET_H * self.monitor.scale).ceil() as i32;
+        Some(RECT {
+            left: self.pos_phys.0,
+            top: self.pos_phys.1,
+            right: self.pos_phys.0 + w_px,
+            bottom: self.pos_phys.1 + h_px,
         })
     }
 
@@ -498,9 +514,10 @@ fn make_fmt(
     weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
     align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
 ) -> Result<IDWriteTextFormat> {
+    let ui_font = HSTRING::from(best_ui_font_family(core));
     let fmt = unsafe {
         core.dwrite_factory.CreateTextFormat(
-            w!("Microsoft YaHei UI"),
+            PCWSTR(ui_font.as_ptr()),
             None,
             weight,
             DWRITE_FONT_STYLE_NORMAL,
@@ -524,6 +541,7 @@ unsafe extern "system" fn widget_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_WINDOWPOSCHANGING => {
             if !lparam.0.eq(&0) {
                 let wp = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };

@@ -15,17 +15,17 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST, RegisterClassW,
-    SW_HIDE, SW_SHOW, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE,
-    WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST, IDC_ARROW,
+    LoadCursorW, RegisterClassW, SW_HIDE, SW_SHOW, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WNDCLASSW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 use windows_numerics::Vector2;
 
 use crate::compositor::make_brush;
 use crate::devices::{BackgroundApp, RemovableDrive};
-use crate::graphics::{GlassSurface, GraphicsCore};
+use crate::graphics::{GlassSurface, GraphicsCore, best_ui_font_family};
 use crate::win_util::MonitorMetrics;
 
 const PANEL_W: f32 = 332.0;
@@ -84,6 +84,7 @@ pub struct ControlCenterPopup {
     right_fmt: IDWriteTextFormat,
     monitor: MonitorMetrics,
     open: bool,
+    window_shown: bool,
     open_spring: Spring,
     opened_at: Instant,
     pos_phys: (i32, i32),
@@ -104,6 +105,7 @@ impl ControlCenterPopup {
             lpfnWndProc: Some(cc_wnd_proc),
             hInstance: hinstance,
             lpszClassName: class_name,
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
             ..Default::default()
         };
         unsafe {
@@ -152,6 +154,7 @@ impl ControlCenterPopup {
             right_fmt,
             monitor,
             open: false,
+            window_shown: false,
             open_spring: Spring::new(0.0),
             opened_at: Instant::now(),
             pos_phys: (0, 0),
@@ -164,6 +167,18 @@ impl ControlCenterPopup {
 
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    pub fn hide_immediately(&mut self) {
+        self.open = false;
+        self.open_spring.snap(0.0);
+        CC_EVENTS.with(|e| *e.borrow_mut() = CcEvents::default());
+        if self.window_shown {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.window_shown = false;
+        }
     }
 
     pub fn set_status_toast(&mut self, msg: String, now: Instant) {
@@ -192,6 +207,7 @@ impl ControlCenterPopup {
     pub fn open(&mut self, monitor: MonitorMetrics, menubar_height: f32, now: Instant) {
         self.set_monitor(monitor);
         self.open = true;
+        self.window_shown = true;
         self.opened_at = now;
         self.open_spring.snap(0.0);
         self.open_spring.set_target(1.0);
@@ -273,8 +289,11 @@ impl ControlCenterPopup {
         let alpha = self.open_spring.value.clamp(0.0, 1.0);
 
         if !self.open && alpha <= 0.02 {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            if self.window_shown {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                self.window_shown = false;
             }
             return (false, action);
         }
@@ -802,9 +821,10 @@ fn make_fmt(
     weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
     align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
 ) -> Result<IDWriteTextFormat> {
+    let ui_font = HSTRING::from(best_ui_font_family(core));
     let fmt = unsafe {
         core.dwrite_factory.CreateTextFormat(
-            w!("Microsoft YaHei UI"),
+            PCWSTR(ui_font.as_ptr()),
             None,
             weight,
             DWRITE_FONT_STYLE_NORMAL,

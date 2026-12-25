@@ -38,9 +38,15 @@ pub struct TrayIcon {
 
 impl TrayIcon {
     pub fn new(hwnd: HWND) -> Self {
+        let mut this = Self { hwnd, added: false };
+        this.re_add();
+        this
+    }
+
+    pub fn re_add(&mut self) {
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
+            hWnd: self.hwnd,
             uID: TRAY_ICON_ID,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: WM_TRAY_CALLBACK,
@@ -51,12 +57,11 @@ impl TrayIcon {
             nid.hIcon = icon;
         }
 
-        let tip: Vec<u16> = "SilkDock v0.4 — macOS 风格桌面套件".encode_utf16().collect();
+        let tip: Vec<u16> = "SilkDock v0.5 — macOS 风格桌面套件".encode_utf16().collect();
         let copy_len = tip.len().min(nid.szTip.len().saturating_sub(1));
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
 
-        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
-        Self { hwnd, added }
+        self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
     }
 
     pub fn show_context_menu(&self, state: &TrayMenuState) -> Option<usize> {

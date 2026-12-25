@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use dock_core::PinnedApp;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
@@ -158,15 +158,6 @@ pub fn monitor_containing_point(monitors: &[MonitorMetrics], pt: (i32, i32)) -> 
         .iter()
         .position(|m| m.contains_point(pt))
         .unwrap_or(0)
-}
-
-pub fn monitor_index_for_hwnd(monitors: &[MonitorMetrics], hwnd: HWND) -> Option<usize> {
-    if hwnd.is_invalid() {
-        return None;
-    }
-    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    let raw = hmon.0 as isize;
-    monitors.iter().position(|m| m.hmonitor == raw)
 }
 
 pub fn is_system_light_theme() -> bool {

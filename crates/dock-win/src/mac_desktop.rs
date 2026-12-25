@@ -4,45 +4,50 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use dock_core::{PinnedApp, RectF, Spring, SpringParams};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT, ID2D1Bitmap1,
+    ID2D1DeviceContext, ID2D1Factory1,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP, IDWriteTextFormat,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_LINE_SPACING_METHOD_UNIFORM,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
 };
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW,
-    SHFileOperationW, ShellExecuteExW, ShellExecuteW,
+    FO_DELETE, FOF_ALLOWUNDO, FOLDERID_Desktop, FOLDERID_PublicDesktop, KF_FLAG_DEFAULT,
+    SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW, SHFileOperationW,
+    SHGetKnownFolderPath, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, HWND_BOTTOM, MF_SEPARATOR, MF_STRING, RegisterClassW, SW_HIDE, SW_SHOW,
-    SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WINDOWPOS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_WINDOWPOSCHANGING, WNDCLASSW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetCursorPos, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM, IDC_ARROW, LoadCursorW, MA_NOACTIVATE,
+    MF_SEPARATOR, MF_STRING, RegisterClassW, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WINDOWPOS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_WINDOWPOSCHANGING, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows::core::{HSTRING, PCWSTR, Result, w};
+use windows::core::{BOOL, GUID, HSTRING, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::compositor::{make_brush, make_vertical_gradient};
-use crate::graphics::{GraphicsCore, OverlaySurface};
+use crate::graphics::{GraphicsCore, OverlaySurface, best_ui_font_family};
 use crate::icons::IconCache;
 use crate::win_util::{MonitorMetrics, default_config_path, resolve_lnk_target};
 use crate::window_anim::draw_apple_folder_vector;
 
-const CELL_W: f32 = 88.0;
-const CELL_H: f32 = 98.0;
+const CELL_W: f32 = 94.0;
+const CELL_H: f32 = 104.0;
 const GRID_PAD_X: f32 = 16.0;
 const GRID_PAD_Y: f32 = 14.0;
 const ICON_SIZE: f32 = 54.0;
@@ -106,6 +111,7 @@ struct DesktopInput {
 
 thread_local! {
     static INPUT: RefCell<DesktopInput> = RefCell::new(DesktopInput::default());
+    static WIDGET_EXCLUSION_RECT: RefCell<Option<RECT>> = const { RefCell::new(None) };
 }
 
 type DragState = (usize, (f32, f32), (f32, f32), bool);
@@ -114,6 +120,7 @@ pub struct MacDesktopIcons {
     hwnd: HWND,
     surface: OverlaySurface,
     d2d_factory: ID2D1Factory1,
+    dwrite_factory: IDWriteFactory,
     label_fmt: IDWriteTextFormat,
     badge_fmt: IDWriteTextFormat,
     monitor: MonitorMetrics,
@@ -146,6 +153,7 @@ impl MacDesktopIcons {
             lpfnWndProc: Some(mac_desktop_wnd_proc),
             hInstance: hinstance,
             lpszClassName: class_name,
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
             ..Default::default()
         };
         unsafe {
@@ -155,7 +163,7 @@ impl MacDesktopIcons {
         let (ox, oy, ow, oh) = compute_area(monitor, menubar_h, dock_safe_h);
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW,
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class_name,
                 w!("SilkDock Mac Desktop"),
                 WS_POPUP,
@@ -183,14 +191,15 @@ impl MacDesktopIcons {
 
         let surface = OverlaySurface::new(core, hwnd, ow as u32, oh as u32, monitor.scale)?;
 
+        let ui_font = HSTRING::from(best_ui_font_family(core));
         let label_fmt = unsafe {
             core.dwrite_factory.CreateTextFormat(
-                w!("Microsoft YaHei UI"),
+                PCWSTR(ui_font.as_ptr()),
                 None,
-                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                11.5,
+                12.0,
                 w!("zh-CN"),
             )?
         };
@@ -198,24 +207,34 @@ impl MacDesktopIcons {
             let _ = label_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = label_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             let _ = label_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = label_fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 15.5, 12.5);
+            let ellipsis = core
+                .dwrite_factory
+                .CreateEllipsisTrimmingSign(&label_fmt)
+                .ok();
             let _ = label_fmt.SetTrimming(
                 &DWRITE_TRIMMING {
                     granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
                     delimiter: 0,
                     delimiterCount: 0,
                 },
-                None,
+                ellipsis.as_ref(),
             );
         }
 
+        let badge_family = HSTRING::from(font_or_fallback(
+            core,
+            "Segoe UI Variable Text",
+            "Segoe UI",
+        ));
         let badge_fmt = unsafe {
             core.dwrite_factory.CreateTextFormat(
-                w!("Segoe UI"),
+                PCWSTR(badge_family.as_ptr()),
                 None,
-                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                9.5,
+                9.0,
                 w!("en-US"),
             )?
         };
@@ -236,6 +255,7 @@ impl MacDesktopIcons {
             hwnd,
             surface,
             d2d_factory: core.d2d_factory.clone(),
+            dwrite_factory: core.dwrite_factory.clone(),
             label_fmt,
             badge_fmt,
             monitor,
@@ -255,6 +275,27 @@ impl MacDesktopIcons {
         };
         this.rescan_desktop();
         Ok(this)
+    }
+
+    pub fn set_widget_exclusion_rect(&self, rect: Option<RECT>) {
+        WIDGET_EXCLUSION_RECT.with(|slot| *slot.borrow_mut() = rect);
+    }
+
+    pub fn ensure_desktop_layer(&self) {
+        if self.visible && !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_BOTTOM),
+                    self.origin_phys.0,
+                    self.origin_phys.1,
+                    self.size_phys.0,
+                    self.size_phys.1,
+                    SWP_NOACTIVATE,
+                );
+            }
+        }
     }
 
     pub fn update_layout(&mut self, monitor: MonitorMetrics, menubar_h: f32, dock_safe_h: f32) {
@@ -674,7 +715,7 @@ impl MacDesktopIcons {
                     let mut sei = SHELLEXECUTEINFOW {
                         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
                         fMask: SEE_MASK_INVOKEIDLIST,
-                        hwnd: self.hwnd,
+                        hwnd: HWND::default(),
                         lpVerb: w!("properties"),
                         lpFile: PCWSTR(file_h.as_ptr()),
                         nShow: SW_SHOW.0,
@@ -690,7 +731,7 @@ impl MacDesktopIcons {
                         .chain(std::iter::once(0))
                         .collect();
                     let mut op = SHFILEOPSTRUCTW {
-                        hwnd: self.hwnd,
+                        hwnd: HWND::default(),
                         wFunc: FO_DELETE,
                         pFrom: PCWSTR(from_wide.as_mut_ptr()),
                         fFlags: FOF_ALLOWUNDO.0 as u16,
@@ -863,65 +904,76 @@ impl MacDesktopIcons {
             }
         }
 
-        // Crisp label below icon (Apple blue pill when selected, shadowed white text otherwise).
-        let label_rect = RectF::new(cell.x + 3.0, cell.y + ICON_SIZE + 13.0, cell.w - 6.0, 30.0);
-        if is_selected {
-            let pill_w = (item.label.chars().count() as f32 * 8.5 + 14.0).clamp(32.0, cell.w - 6.0);
-            let pill_x = cell.x + (cell.w - pill_w) * 0.5;
-            let pill_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: pill_x,
-                    top: label_rect.y - 1.0,
-                    right: pill_x + pill_w,
-                    bottom: label_rect.y + 18.0,
-                },
-                radiusX: 5.0,
-                radiusY: 5.0,
-            };
-            if let Ok(blue) = make_brush(ctx, [0.04, 0.52, 1.0, 0.94 * alpha]) {
-                unsafe {
-                    ctx.FillRoundedRectangle(&pill_rr, &blue);
-                }
-            }
-        } else {
-            let sh_rect = D2D_RECT_F {
-                left: label_rect.x + 0.8,
-                top: label_rect.y + 1.1,
-                right: label_rect.right() + 0.8,
-                bottom: label_rect.bottom() + 1.1,
-            };
-            if let Ok(sh_br) = make_brush(ctx, [0.0, 0.0, 0.0, 0.72 * alpha]) {
-                let wide: Vec<u16> = item.label.encode_utf16().collect();
-                unsafe {
-                    ctx.DrawText(
-                        &wide,
-                        &self.label_fmt,
-                        &sh_rect,
-                        &sh_br,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                }
-            }
-        }
+        // Crisp macOS Finder label below icon using DirectWrite TextLayout metrics.
+        let label_max_w = cell.w - 6.0;
+        let label_x = cell.x + 3.0;
+        let label_y = cell.y + ICON_SIZE + 12.0;
+        let label_max_h = 34.0;
+        let wide: Vec<u16> = item.label.encode_utf16().collect();
+        let draw_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+        let origin = Vector2 {
+            x: label_x,
+            y: label_y,
+        };
 
-        if let Ok(fg) = make_brush(ctx, [1.0, 1.0, 1.0, 0.98 * alpha]) {
-            let d2d_r = D2D_RECT_F {
-                left: label_rect.x,
-                top: label_rect.y,
-                right: label_rect.right(),
-                bottom: label_rect.bottom(),
-            };
-            let wide: Vec<u16> = item.label.encode_utf16().collect();
-            unsafe {
-                ctx.DrawText(
-                    &wide,
-                    &self.label_fmt,
-                    &d2d_r,
-                    &fg,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
+        if let Ok(layout) = unsafe {
+            self.dwrite_factory
+                .CreateTextLayout(&wide, &self.label_fmt, label_max_w, label_max_h)
+        } {
+            if is_selected {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
+                    let pad_x = 6.5;
+                    let pad_y = 2.5;
+                    let left = (label_x + metrics.left - pad_x).max(cell.x + 1.0);
+                    let right =
+                        (label_x + metrics.left + metrics.width + pad_x).min(cell.right() - 1.0);
+                    let top = (label_y + metrics.top - pad_y).max(cell.y + ICON_SIZE + 8.0);
+                    let bottom =
+                        (label_y + metrics.top + metrics.height + pad_y).min(cell.bottom() - 1.0);
+                    let pill_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left,
+                            top,
+                            right,
+                            bottom,
+                        },
+                        radiusX: 5.5,
+                        radiusY: 5.5,
+                    };
+                    if let Ok(blue) = make_brush(ctx, [0.04, 0.52, 1.0, 0.94 * alpha]) {
+                        unsafe {
+                            ctx.FillRoundedRectangle(&pill_rr, &blue);
+                        }
+                    }
+                }
+            } else {
+                // Soft macOS Finder ambient shadow (no harsh double-printed offset).
+                for (ox, oy, op) in [
+                    (0.0_f32, 1.2_f32, 0.42_f32),
+                    (0.0, 2.2, 0.20),
+                    (0.0, 0.4, 0.22),
+                ] {
+                    if let Ok(sh_br) = make_brush(ctx, [0.0, 0.0, 0.0, op * alpha]) {
+                        unsafe {
+                            ctx.DrawTextLayout(
+                                Vector2 {
+                                    x: origin.x + ox,
+                                    y: origin.y + oy,
+                                },
+                                &layout,
+                                &sh_br,
+                                draw_opts,
+                            );
+                        }
+                    }
+                }
+            }
+
+            if let Ok(fg) = make_brush(ctx, [1.0, 1.0, 1.0, 0.98 * alpha]) {
+                unsafe {
+                    ctx.DrawTextLayout(origin, &layout, &fg, draw_opts);
+                }
             }
         }
     }
@@ -1181,19 +1233,57 @@ fn compute_area(monitor: MonitorMetrics, menubar_h: f32, dock_safe_h: f32) -> (i
     )
 }
 
-fn desktop_directories() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let p = PathBuf::from(profile).join("Desktop");
-        if p.is_dir() {
-            dirs.push(p);
+fn font_or_fallback(core: &GraphicsCore, preferred: &str, fallback: &str) -> String {
+    let mut collection: Option<IDWriteFontCollection> = None;
+    let got = unsafe {
+        core.dwrite_factory
+            .GetSystemFontCollection(&mut collection, false)
+    };
+    if got.is_ok()
+        && let Some(col) = collection
+    {
+        let wide = HSTRING::from(preferred);
+        let mut idx: u32 = 0;
+        let mut exists = BOOL(0);
+        if unsafe { col.FindFamilyName(PCWSTR(wide.as_ptr()), &mut idx, &mut exists) }.is_ok()
+            && exists.as_bool()
+        {
+            return preferred.to_string();
         }
     }
-    if let Ok(public) = std::env::var("PUBLIC") {
-        let p = PathBuf::from(public).join("Desktop");
-        if p.is_dir() {
-            dirs.push(p);
-        }
+    fallback.to_string()
+}
+
+fn known_folder_path(id: &GUID) -> Option<PathBuf> {
+    let raw = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok()?;
+    let path_str = unsafe { raw.to_string() }.ok();
+    unsafe {
+        CoTaskMemFree(Some(raw.0.cast()));
+    }
+    path_str.map(PathBuf::from).filter(|p| p.is_dir())
+}
+
+fn desktop_directories() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let user_dir = known_folder_path(&FOLDERID_Desktop).or_else(|| {
+        std::env::var("USERPROFILE")
+            .ok()
+            .map(|p| PathBuf::from(p).join("Desktop"))
+            .filter(|p| p.is_dir())
+    });
+    if let Some(p) = user_dir {
+        dirs.push(p);
+    }
+    let public_dir = known_folder_path(&FOLDERID_PublicDesktop).or_else(|| {
+        std::env::var("PUBLIC")
+            .ok()
+            .map(|p| PathBuf::from(p).join("Desktop"))
+            .filter(|p| p.is_dir())
+    });
+    if let Some(p) = public_dir
+        && !dirs.iter().any(|existing| existing == &p)
+    {
+        dirs.push(p);
     }
     dirs
 }
@@ -1291,7 +1381,8 @@ fn classify_entry(path: &Path, raw_name: &str) -> (String, DesktopKind) {
 }
 
 fn create_new_desktop_folder() {
-    let Some(base) = std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Desktop"))
+    let Some(base) = known_folder_path(&FOLDERID_Desktop)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Desktop")))
     else {
         return;
     };
@@ -1336,6 +1427,20 @@ unsafe extern "system" fn mac_desktop_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let inside_widget = WIDGET_EXCLUSION_RECT.with(|slot| {
+                slot.borrow()
+                    .is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+            });
+            if inside_widget {
+                LRESULT(HTTRANSPARENT as isize)
+            } else {
+                LRESULT(HTCLIENT as isize)
+            }
+        }
         WM_WINDOWPOSCHANGING => {
             if lparam.0 != 0 {
                 let wp = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };

@@ -2,13 +2,12 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::UI::Shell::{
-    QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
-    SHQueryUserNotificationState,
+    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, WS_CAPTION,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
 };
 use windows::core::BOOL;
 
@@ -34,9 +33,7 @@ pub fn is_foreground_fullscreen(own_pid: u32, monitor: &MonitorMetrics) -> bool 
     }
 
     if let Ok(state) = unsafe { SHQueryUserNotificationState() }
-        && (state == QUNS_BUSY
-            || state == QUNS_RUNNING_D3D_FULL_SCREEN
-            || state == QUNS_PRESENTATION_MODE)
+        && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)
     {
         return true;
     }
@@ -47,7 +44,14 @@ pub fn is_foreground_fullscreen(own_pid: u32, monitor: &MonitorMetrics) -> bool 
         let class = from_wide_slice(&class_buf[..len as usize]);
         if matches!(
             class.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "NotifyIconOverflowWindow"
+                | "Windows.UI.Core.CoreWindow"
+                | "XamlExplorerHostIslandWindow"
         ) {
             return false;
         }
@@ -55,6 +59,13 @@ pub fn is_foreground_fullscreen(own_pid: u32, monitor: &MonitorMetrics) -> bool 
 
     let ex_style = unsafe { GetWindowLongPtrW(fg, GWL_EXSTYLE) } as u32;
     if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return false;
+    }
+
+    // Maximized normal apps (especially with expand_work_area=true) must NOT trigger fullscreen hiding.
+    let style = unsafe { GetWindowLongPtrW(fg, GWL_STYLE) } as u32;
+    let has_normal_frame = (style & (WS_CAPTION.0 | WS_MAXIMIZEBOX.0 | WS_THICKFRAME.0)) != 0;
+    if unsafe { IsZoomed(fg) }.as_bool() && has_normal_frame {
         return false;
     }
 
@@ -71,7 +82,6 @@ pub fn is_foreground_fullscreen(own_pid: u32, monitor: &MonitorMetrics) -> bool 
         return false;
     }
 
-    let style = unsafe { GetWindowLongPtrW(fg, GWL_STYLE) } as u32;
     let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
     let exact_monitor_match = rect.left == monitor.left
         && rect.top == monitor.top

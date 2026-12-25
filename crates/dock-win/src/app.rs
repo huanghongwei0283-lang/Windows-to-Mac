@@ -16,17 +16,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     UnregisterHotKey, VK_LBUTTON, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowTextLengthW, GetWindowTextW,
-    HWND_TOPMOST, IsIconic, KillTimer, LoadCursorW, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE,
-    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterShellHookWindow,
-    RegisterWindowMessageW, SW_SHOW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetTimer, SetWindowPos, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN, WM_QUERYENDSESSION,
-    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowTextLengthW,
+    GetWindowTextW, HWND_TOPMOST, IsIconic, KillTimer, LoadCursorW, MF_SEPARATOR, MF_STRING, MSG,
+    PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterShellHookWindow, RegisterWindowMessageW, SW_SHOW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetTimer, SetWindowPos, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN,
+    WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -55,7 +55,7 @@ use crate::tray::{
 use crate::widgets::DesktopWidget;
 use crate::win_util::{
     MonitorMetrics, default_config_path, detect_default_pinned_apps, enumerate_all_monitors,
-    is_system_light_theme, monitor_containing_point, monitor_index_for_hwnd,
+    is_system_light_theme, monitor_containing_point,
     read_windows_taskbar_pinned_apps, set_window_click_through,
 };
 use crate::window_anim::GenieAnimator;
@@ -63,7 +63,8 @@ use crate::windows_tracker::{
     WM_APP_WINDOWS_CHANGED, WindowEventHooks, activate_or_toggle_group,
     activate_running_app_by_exe, clear_windows_dirty, enumerate_running_groups,
     force_activate_window, get_window_title_and_rect, is_multi_instance_risk_im,
-    is_process_running_by_exe, launch_app, query_hwnd_exe_and_title,
+    is_process_running_by_exe, is_qt_or_electron_tray_app, launch_app, query_hwnd_exe_and_title,
+    spawn_open_system_tray_overflow,
 };
 
 const WM_CONTEXTMENU_MSG: u32 = 0x007B;
@@ -71,7 +72,7 @@ const HSHELL_FLASH: usize = 0x8006;
 const HOTKEY_TOGGLE_TASKBAR: i32 = 9001;
 const HOTKEY_SPOTLIGHT: i32 = 9002;
 const TIMER_IDLE_POLL: usize = 1;
-const IDLE_POLL_MS: u32 = 60;
+const IDLE_POLL_MS: u32 = 12;
 const WM_APP_WAKE_LOOP: u32 = WM_APP + 30;
 
 const DOCK_CTX_FOCUS: usize = 3001;
@@ -228,7 +229,7 @@ pub fn load_or_create_config() -> (DockConfig, PathBuf) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(toml_text) = cfg.to_toml_string() {
-        let header = "# SilkDock v0.4 配置文件 — 修改后可通过托盘菜单「重新加载配置文件」即时生效\n# 快捷键: Ctrl+Alt+Shift+T 切换原生任务栏 | Alt+Space 打开 Spotlight 搜索\n\n";
+        let header = "# SilkDock v0.5 配置文件 — 修改后可通过托盘菜单「重新加载配置文件」即时生效\n# 快捷键: Ctrl+Alt+Shift+T 切换原生任务栏 | Alt+Space 打开 Spotlight 搜索\n\n";
         let _ = std::fs::write(&path, format!("{header}{toml_text}"));
     }
     (cfg, path)
@@ -331,7 +332,7 @@ pub fn run() -> Result<()> {
     }
 
     let _win_hooks = WindowEventHooks::install(host_hwnd);
-    let tray = TrayIcon::new(host_hwnd);
+    let mut tray = TrayIcon::new(host_hwnd);
 
     let mut effective_config = build_effective_config(&config);
 
@@ -361,14 +362,17 @@ pub fn run() -> Result<()> {
         &config.widgets,
         config.menubar.height,
     )?;
+    mac_desktop.set_widget_exclusion_rect(widget.screen_rect_phys());
     let mut hot_corners = HotCornersTracker::new();
     let mut icons = IconCache::new();
 
     let mut system_is_light = is_system_light_theme();
     let mut last_frame_time = Instant::now();
+    let mut last_window_state_check = Instant::now() - Duration::from_secs(1);
     let mut idle_timer_running = false;
     let mut needs_render = true;
     let mut animating = false;
+    let mut was_animating = false;
 
     let mut usb_drives: Vec<RemovableDrive> = devices::list_removable_drives();
     let mut bg_apps: Vec<BackgroundApp> = Vec::new();
@@ -468,7 +472,12 @@ pub fn run() -> Result<()> {
         }
 
         let now = Instant::now();
-        let dt = now.duration_since(last_frame_time).as_secs_f32().min(0.05);
+        let raw_dt = now.duration_since(last_frame_time).as_secs_f32().min(0.05);
+        let dt = if !was_animating {
+            raw_dt.min(1.0 / 120.0)
+        } else {
+            raw_dt
+        };
         last_frame_time = now;
 
         let mut cursor_pt = POINT::default();
@@ -481,8 +490,13 @@ pub fn run() -> Result<()> {
         let cursor_mon_idx = monitor_containing_point(&all_monitors, cursor_phys);
         let lbutton_down = (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0;
 
-        if ev.taskbar_created && is_native_taskbar_hidden() {
-            enforce_native_taskbar_hidden();
+        if ev.taskbar_created {
+            tray.re_add();
+            sync_desktop_icon_mode(&config);
+            mac_desktop.ensure_desktop_layer();
+            if is_native_taskbar_hidden() {
+                enforce_native_taskbar_hidden();
+            }
         }
 
         if ev.toggle_taskbar_hotkey {
@@ -604,8 +618,10 @@ pub fn run() -> Result<()> {
                 control_center.set_monitor(pm);
                 mac_desktop.update_layout(pm, config.menubar.height, dock_safe_height(&config));
                 widget.update_layout(pm, &config.widgets, config.menubar.height);
+                mac_desktop.set_widget_exclusion_rect(widget.screen_rect_phys());
                 icons.clear();
             }
+            last_window_state_check = now - Duration::from_secs(1);
             needs_render = true;
         }
 
@@ -688,6 +704,26 @@ pub fn run() -> Result<()> {
             needs_render = true;
         }
 
+        // Refresh per-monitor fullscreen / maximized flags only on window events or every 120ms.
+        let refresh_win_state = ev.windows_dirty
+            || ev.display_dirty
+            || now.duration_since(last_window_state_check) >= Duration::from_millis(120);
+        if refresh_win_state {
+            last_window_state_check = now;
+            for surf in &mut surfaces {
+                let in_fs = is_foreground_fullscreen(own_pid, &surf.monitor);
+                if in_fs != surf.was_fullscreen {
+                    surf.was_fullscreen = in_fs;
+                    needs_render = true;
+                }
+                let has_max = !in_fs && is_monitor_window_maximized(own_pid, &surf.monitor);
+                if has_max != surf.was_maximized {
+                    surf.was_maximized = has_max;
+                    needs_render = true;
+                }
+            }
+        }
+
         // Handle Dock left clicks routed to the exact monitor's dock_hwnd.
         if let Some((target_hwnd_raw, sx, sy)) = ev.left_click
             && let Some(surf) = surfaces
@@ -715,27 +751,37 @@ pub fn run() -> Result<()> {
                         let first_hwnd = hwnds[0];
                         let icon_screen_rect =
                             local_to_monitor_rect(item_icon_rect, surf.strip_origin, surf.monitor);
+                        let is_iconic = unsafe { IsIconic(HWND(first_hwnd as *mut _)) }.as_bool();
                         if config.window_animation.enabled
                             && hwnds.len() == 1
                             && focused
-                            && !unsafe { IsIconic(HWND(first_hwnd as *mut _)) }.as_bool()
+                            && !is_iconic
                         {
                             genie.start_minimize(
                                 surf.monitor,
                                 first_hwnd,
                                 icon_screen_rect,
                                 config.window_animation.duration_ms,
-                                &palette,
                             );
                         } else if config.window_animation.enabled
-                            && unsafe { IsIconic(HWND(first_hwnd as *mut _)) }.as_bool()
+                            && is_iconic
+                            && !is_qt_or_electron_tray_app(&clicked_key.0)
                         {
                             genie.start_restore(
                                 surf.monitor,
                                 first_hwnd,
                                 icon_screen_rect,
                                 config.window_animation.duration_ms,
-                                &palette,
+                            );
+                        } else if is_iconic && is_qt_or_electron_tray_app(&clicked_key.0) {
+                            let target = surf.model.items[pos].target.clone();
+                            let args = surf.model.items[pos].args.clone();
+                            activate_or_safely_launch(
+                                &groups,
+                                &clicked_key.0,
+                                &target,
+                                args.as_deref(),
+                                own_pid,
                             );
                         } else {
                             activate_or_toggle_group(&hwnds, focused);
@@ -745,7 +791,13 @@ pub fn run() -> Result<()> {
                         let target = surf.model.items[pos].target.clone();
                         let args = surf.model.items[pos].args.clone();
                         let key_str = surf.model.items[pos].key.0.clone();
-                        if !activate_or_safely_launch(&groups, &key_str, &target, args.as_deref(), own_pid) {
+                        if !activate_or_safely_launch(
+                            &groups,
+                            &key_str,
+                            &target,
+                            args.as_deref(),
+                            own_pid,
+                        ) {
                             surf.model.trigger_bounce(pos, BounceMode::Launch);
                         } else {
                             surf.model.trigger_bounce(pos, BounceMode::Tap);
@@ -756,7 +808,7 @@ pub fn run() -> Result<()> {
             }
         }
 
-        // Handle Dock right clicks (with Pin / Unpin / smooth CloseFade).
+        // Handle Dock right clicks (with Pin / Unpin / clean native close).
         if let Some((target_hwnd_raw, sx, sy)) = ev.right_click
             && let Some(surf_idx) = surfaces
                 .iter()
@@ -801,18 +853,14 @@ pub fn run() -> Result<()> {
                             DOCK_CTX_FOCUS => activate_or_toggle_group(&hwnds, focused),
                             DOCK_CTX_NEW => launch_app(&target, args.as_deref()),
                             DOCK_CTX_CLOSE_ALL => {
-                                for (i, &raw) in hwnds.iter().enumerate() {
-                                    if i == 0 && config.window_animation.enabled {
-                                        genie.start_close(surf_mon, raw, &palette);
-                                    } else {
-                                        unsafe {
-                                            let _ = PostMessageW(
-                                                Some(HWND(raw as *mut _)),
-                                                WM_CLOSE,
-                                                WPARAM(0),
-                                                LPARAM(0),
-                                            );
-                                        }
+                                for &raw in &hwnds {
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(HWND(raw as *mut _)),
+                                            WM_CLOSE,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
                                     }
                                 }
                             }
@@ -848,11 +896,18 @@ pub fn run() -> Result<()> {
 
         // Hot Corners evaluated on whichever monitor currently holds the cursor.
         let cursor_mon = surfaces[cursor_mon_idx].monitor;
-        let cursor_mon_fs = is_foreground_fullscreen(own_pid, &cursor_mon);
+        let cursor_mon_fs = surfaces[cursor_mon_idx].was_fullscreen;
         if !spotlight.is_open()
             && !control_center.is_open()
-            && let Some(action) =
-                hot_corners.update(cursor_phys, &cursor_mon, &config.hot_corners, cursor_mon_fs, now)
+            && let Some(action) = hot_corners.update(
+                cursor_phys,
+                &cursor_mon,
+                &all_monitors,
+                &config.hot_corners,
+                cursor_mon_fs,
+                lbutton_down,
+                now,
+            )
         {
             match action {
                 CornerAction::MissionControl => input_sim::open_mission_control(),
@@ -903,16 +958,8 @@ pub fn run() -> Result<()> {
                 needs_render = true;
             }
 
-            let in_fs = is_foreground_fullscreen(own_pid, &surf.monitor);
-            if in_fs != surf.was_fullscreen {
-                surf.was_fullscreen = in_fs;
-                needs_render = true;
-            }
-            let has_max = !in_fs && is_monitor_window_maximized(own_pid, &surf.monitor);
-            if has_max != surf.was_maximized {
-                surf.was_maximized = has_max;
-                needs_render = true;
-            }
+            let in_fs = surf.was_fullscreen;
+            let has_max = surf.was_maximized;
 
             let (mb_anim, mb_act) = surf.menubar.step_and_render(
                 dt,
@@ -1070,8 +1117,14 @@ pub fn run() -> Result<()> {
         );
         if let Some(act) = cc_action {
             match act {
-                ControlCenterAction::OpenQuickSettings => input_sim::open_quick_settings(),
-                ControlCenterAction::OpenSystemTray => input_sim::open_system_tray_overflow(),
+                ControlCenterAction::OpenQuickSettings => {
+                    control_center.hide_immediately();
+                    input_sim::open_quick_settings();
+                }
+                ControlCenterAction::OpenSystemTray => {
+                    control_center.hide_immediately();
+                    spawn_open_system_tray_overflow();
+                }
                 ControlCenterAction::ToggleDesktopIcons => {
                     config.widgets.hide_desktop_icons = !config.widgets.hide_desktop_icons;
                     sync_desktop_icon_mode(&config);
@@ -1095,11 +1148,16 @@ pub fn run() -> Result<()> {
                         input_sim::open_safe_remove_hardware();
                     }
                 },
-                ControlCenterAction::OpenSafeRemoveDialog => input_sim::open_safe_remove_hardware(),
+                ControlCenterAction::OpenSafeRemoveDialog => {
+                    control_center.hide_immediately();
+                    input_sim::open_safe_remove_hardware();
+                }
                 ControlCenterAction::ActivateBackgroundApp { exe_path, exe_name } => {
+                    control_center.hide_immediately();
                     activate_or_safely_launch(&groups, &exe_name, &exe_path, None, own_pid);
                 }
                 ControlCenterAction::FocusNotification(key) => {
+                    control_center.hide_immediately();
                     focus_alert(&mut alerts, &mut surfaces, &key, own_pid);
                 }
             }
@@ -1162,12 +1220,17 @@ pub fn run() -> Result<()> {
         }
 
         // Desktop Widget tick (primary monitor wallpaper layer).
+        let prev_widget_rect = widget.screen_rect_phys();
         if let Some((wx, wy)) = widget.tick(&config.widgets, &palette, theme_changed) {
             config.widgets.x = Some(wx);
             config.widgets.y = Some(wy);
             effective_config = build_effective_config(&config);
             apply_config_to_surfaces(&mut surfaces, &effective_config);
             save_config_quiet(&config, &config_path);
+        }
+        let next_widget_rect = widget.screen_rect_phys();
+        if next_widget_rect != prev_widget_rect {
+            mac_desktop.set_widget_exclusion_rect(next_widget_rect);
         }
 
         // Spotlight tick.
@@ -1180,9 +1243,23 @@ pub fn run() -> Result<()> {
             spotlight.tick(dt, now, &config, &rw_for_spotlight, &palette);
         if let Some(s_act) = spot_action {
             match s_act {
-                SpotlightAction::Launch { target, args } => launch_app(&target, args.as_deref()),
+                SpotlightAction::Launch { target, args } => {
+                    let key_lower = AppKey::from_target(&target).0;
+                    activate_or_safely_launch(
+                        &groups,
+                        &key_lower,
+                        &target,
+                        args.as_deref(),
+                        own_pid,
+                    );
+                }
                 SpotlightAction::FocusWindow { hwnd: target_raw } => {
+                    let is_tray_sensitive = groups
+                        .iter()
+                        .find(|g| g.hwnds.contains(&target_raw))
+                        .is_some_and(|g| is_qt_or_electron_tray_app(&g.key.0));
                     if config.window_animation.enabled
+                        && !is_tray_sensitive
                         && unsafe { IsIconic(HWND(target_raw as *mut _)) }.as_bool()
                     {
                         let surf = &surfaces[cursor_mon_idx];
@@ -1196,7 +1273,6 @@ pub fn run() -> Result<()> {
                             target_raw,
                             anchor,
                             config.window_animation.duration_ms,
-                            &palette,
                         );
                     } else {
                         activate_or_toggle_group(&[target_raw], false);
@@ -1279,7 +1355,12 @@ pub fn run() -> Result<()> {
                     hwnd: target_raw,
                     anchor_rect,
                 } => {
+                    let is_tray_sensitive = groups
+                        .iter()
+                        .find(|g| g.hwnds.contains(&target_raw))
+                        .is_some_and(|g| is_qt_or_electron_tray_app(&g.key.0));
                     if config.window_animation.enabled
+                        && !is_tray_sensitive
                         && unsafe { IsIconic(HWND(target_raw as *mut _)) }.as_bool()
                     {
                         let mon = hovered_dock_info
@@ -1291,27 +1372,19 @@ pub fn run() -> Result<()> {
                             target_raw,
                             anchor_rect,
                             config.window_animation.duration_ms,
-                            &palette,
                         );
                     } else {
                         activate_or_toggle_group(&[target_raw], false);
                     }
                 }
                 PreviewAction::CloseWindow { hwnd: target_raw } => {
-                    if config.window_animation.enabled {
-                        let mons: Vec<MonitorMetrics> = surfaces.iter().map(|s| s.monitor).collect();
-                        let m_idx = monitor_index_for_hwnd(&mons, HWND(target_raw as *mut _))
-                            .unwrap_or(0);
-                        genie.start_close(surfaces[m_idx].monitor, target_raw, &palette);
-                    } else {
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(target_raw as *mut _)),
-                                WM_CLOSE,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(target_raw as *mut _)),
+                            WM_CLOSE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
                     }
                     PENDING_EVENTS.with(|c| c.borrow_mut().windows_dirty = true);
                 }
@@ -1367,11 +1440,12 @@ pub fn run() -> Result<()> {
                     ) {
                         widget = wg;
                     }
+                    mac_desktop.set_widget_exclusion_rect(widget.screen_rect_phys());
                 }
             }
         }
 
-        let genie_anim = genie.tick(now, &palette);
+        let genie_anim = genie.tick(now);
 
         animating = any_dock_anim
             || any_menubar_anim
@@ -1381,6 +1455,7 @@ pub fn run() -> Result<()> {
             || cc_anim
             || desk_anim
             || any_interactive;
+        was_animating = animating;
 
         if animating {
             if idle_timer_running {
@@ -1410,15 +1485,21 @@ fn activate_or_safely_launch(
     own_pid: u32,
 ) -> bool {
     if let Some(g) = groups.iter().find(|g| g.key.0 == exe_name_lower) {
-        activate_or_toggle_group(&g.hwnds, false);
-        return true;
+        let iconic_tray_im = is_qt_or_electron_tray_app(exe_name_lower)
+            && g.hwnds
+                .first()
+                .is_some_and(|&h| unsafe { IsIconic(HWND(h as *mut _)) }.as_bool());
+        if !iconic_tray_im {
+            activate_or_toggle_group(&g.hwnds, false);
+            return true;
+        }
     }
     if !exe_name_lower.is_empty() && activate_running_app_by_exe(exe_name_lower, own_pid) {
         return true;
     }
     if is_multi_instance_risk_im(exe_name_lower) && is_process_running_by_exe(exe_name_lower) {
         // Avoid spawning a second QQ/WeChat login window when already running in tray.
-        input_sim::open_system_tray_overflow();
+        spawn_open_system_tray_overflow();
         return true;
     }
     if !exe_path.is_empty() {
@@ -1556,14 +1637,19 @@ fn focus_alert(
     }
     if let Some(alert) = alert_opt {
         if let Some(hwnd_raw) = alert.hwnd {
-            force_activate_window(HWND(hwnd_raw as *mut _));
-            return;
+            let hwnd = HWND(hwnd_raw as *mut _);
+            let skip_raw_restore = is_qt_or_electron_tray_app(&alert.key.0)
+                && unsafe { IsIconic(hwnd) }.as_bool();
+            if !skip_raw_restore {
+                force_activate_window(hwnd);
+                return;
+            }
         }
         if activate_running_app_by_exe(&alert.key.0, own_pid) {
             return;
         }
         if is_multi_instance_risk_im(&alert.key.0) && is_process_running_by_exe(&alert.key.0) {
-            input_sim::open_system_tray_overflow();
+            spawn_open_system_tray_overflow();
         } else if !alert.exe_path.is_empty() {
             launch_app(&alert.exe_path, None);
         }
@@ -1632,6 +1718,7 @@ fn reload_config(
     control_center.set_monitor(pm);
     mac_desktop.update_layout(pm, new_cfg.menubar.height, dock_safe_height(&new_cfg));
     widget.update_layout(pm, &new_cfg.widgets, new_cfg.menubar.height);
+    mac_desktop.set_widget_exclusion_rect(widget.screen_rect_phys());
     icons.clear();
     Some((new_cfg, new_eff))
 }
@@ -1740,6 +1827,7 @@ fn cleanup_before_exit(host_hwnd: HWND, restore_desktop: bool) {
         let _ = KillTimer(Some(host_hwnd), TIMER_IDLE_POLL);
         let _ = UnregisterHotKey(Some(host_hwnd), HOTKEY_TOGGLE_TASKBAR);
         let _ = UnregisterHotKey(Some(host_hwnd), HOTKEY_SPOTLIGHT);
+        let _ = DeregisterShellHookWindow(host_hwnd);
         let _ = DestroyWindow(host_hwnd);
     }
 }

@@ -20,10 +20,10 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS,
     DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory, IDWriteTextFormat,
 };
-use windows::core::{Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::graphics::{GlassSurface, GraphicsCore};
+use crate::graphics::{GlassSurface, GraphicsCore, best_ui_font_family};
 use crate::icons::IconCache;
 
 pub struct CompositorRenderer {
@@ -46,10 +46,11 @@ impl CompositorRenderer {
         dpi_scale: f32,
     ) -> Result<Self> {
         let surface = GlassSurface::new(core, hwnd, phys_width, phys_height, dpi_scale)?;
+        let ui_font = HSTRING::from(best_ui_font_family(core));
 
         let tooltip_format = unsafe {
             core.dwrite_factory.CreateTextFormat(
-                w!("Microsoft YaHei UI"),
+                PCWSTR(ui_font.as_ptr()),
                 None,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 DWRITE_FONT_STYLE_NORMAL,

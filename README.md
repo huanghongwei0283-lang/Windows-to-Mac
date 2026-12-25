@@ -1,29 +1,29 @@
-# SilkDock v0.4 (`Windows-to-Mac`)
+# SilkDock v0.5 (`Windows-to-Mac`)
 
 基于 **Rust + Win32 + `Windows.UI.Composition` + Direct2D 1.1** 的轻量级 Windows 11 macOS 风格桌面套件。
 
-全部显示器与浮窗（多屏底栏 Dock、多屏顶部菜单栏、Apple 风格桌面图标层、控制中心、实时缩略图预览、Genie / 关闭淡出 / 桌面图标打开弹出动画层、Spotlight 搜索、桌面时钟日历组件）共享**同一个 `GraphicsCore` GPU 实例与图标缓存**，无 WebView / 无浏览器内核 / 无 GC，静止时阻塞于消息队列保持极低内存占用与近乎 **0% CPU**。
+全部显示器与浮窗（多屏底栏 Dock、多屏顶部菜单栏、Apple 风格桌面图标层、控制中心、实时缩略图预览、零拷贝 GPU DWM 窗口过渡动画层、Spotlight 搜索、桌面时钟日历组件）共享**同一个 `GraphicsCore` GPU 实例与图标缓存**，无 WebView / 无浏览器内核 / 无 GC，静止时阻塞于消息队列保持极低内存占用与近乎 **0% CPU**。
 
-## v0.4.0 重点修复与升级
+## v0.5.0 重点修复与升级
 
-1. **自动同步 Windows 原生固定任务栏应用**：读取 `%APPDATA%\...\User Pinned\TaskBar` 与注册表 `Taskband\Favorites` 二进制顺序，按完全相同的先后顺序将你固定在 Windows 11 任务栏上的应用（包括 Antigravity 等 UWP / Electron / 传统桌面应用）自动显示在 Dock 中；同时支持 **Dock 右键「固定到 Dock / 从 Dock 取消固定」** 并记忆排除列表。
-2. **全面升级丝滑开关窗口动画**：
-   - 保留 Windows 11 原生 GPU DWM 窗口打开/最大化过渡（不再全局关闭 `SPI_SETANIMATION`）。
-   - **48 条带高清 Genie 漏斗变形**（`HIGH_QUALITY_CUBIC` 插值）：先截屏后计时、先渲染第 0 帧再隐藏原窗口，彻底消除跳帧与闪烁；恢复时增加 **65ms 柔和交叉淡入淡出**。
-   - 预览卡片 `×` 或右键关闭窗口时播放 **190ms macOS 缩放淡出（`CloseFade`）**。
-3. **点击后台 QQ / 微信直接唤醒已登录窗口**：扫描同一 exe 下所有进程（兼容多进程 QQNT / 新版微信 `Weixin.exe` / 旧版 `WeChat.exe` / Steam / 网易云等）的隐藏主窗口，通过 `AllowSetForegroundWindow` + `AttachThreadInput` 可靠置顶唤醒，绝不误开第二个登录窗口。
-4. **彻底根治原生任务栏闪烁**：隐藏原生任务栏时叠加 `WS_EX_LAYERED | WS_EX_TRANSPARENT`、`LWA_ALPHA = 0` 与空区域 `SetWindowRgn(0,0,0,0)`，并在 `EVENT_OBJECT_SHOW`、点击「开始」按钮与 `TaskbarCreated` 时毫秒级重隐，退出/崩溃/`--restore-taskbar` 时无损还原。
-5. **全新 Apple 风格桌面图标与打开动画**：
-   - 接管桌面壁纸层（`HWND_BOTTOM`）：**天蓝渐变 macOS 文件夹**、**去快捷方式箭头的圆角方片应用图标**、**带折角与彩色格式标签的文档卡片（PDF/DOC/XLS/PPT/ZIP/图片/视频等）**。
-   - 支持悬停弹簧微放大、选中毛玻璃底框与蓝色标题胶囊、拖动网格吸附并持久化位置、双击触发 **260ms macOS 图标放大弹出光环动画（`IconLaunchBurst`）**，以及完整右键菜单（打开、打开位置、固定到 Dock、属性、移到废纸篓、新建文件夹、自动整理、一键切换回 Windows 原生桌面）。
-
-## v0.3.0 核心功能保留
-
-- Apple 精绘内置 Dock 图标（开始按钮、访达、备忘录、终端/PowerShell）与透明留白裁剪
-- 右上角控制中心（系统托盘 `Win+B`、快捷设置 `Win+A`、U 盘安全弹出与后台任务列表）
-- 多显示器独立 Dock 与菜单栏、热插拔自动重建
-- 隐藏原生任务栏后扩展工作区至 100% 高度，窗口最大化时顶/底栏平滑淡化并穿透点击
-- QQ / 微信等新消息角标（`#FF3B30`）、柔和两连跳与顶部红色消息胶囊
+1. **彻底解决从顶部控制中心打开微信 / QQ 卡死与白屏问题**：
+   - 移除易引发跨进程死锁的 `AttachThreadInput` 与同步 `ShowWindow` / `BringWindowToTop`，全面改为异步 `ShowWindowAsync` + `SWP_ASYNCWINDOWPOS`。
+   - 禁止对隐藏在托盘的 **Qt（微信 4.x `Weixin.exe`）** / **Electron（QQ NT `QQ.exe`）** 壳窗口强行 `ShowWindow`；改为在后台线程中通过 **Windows 11 UI Automation** 在任务栏保持 `alpha=0` 完全隐身状态下精准触发真实托盘图标（并支持系统托盘溢出浮窗自动唤起），零卡死、零白屏、零任务栏闪烁、零重复登录。
+   - 过滤 QQ NT 停放在屏幕外（`-21333, -21333`）的空壳窗口与最小化托盘 Qt 窗口，不再误显示假运行状态。
+2. **消除 Dock 打开/还原应用「先虚闪烁」并全面提速动画流畅度**：
+   - 移除会造成灰框/虚影闪烁的 `PrintWindow` 截图回退与 CPU 48 条带贴图变形，升级为 **零拷贝 GPU DWM 实时缩略图过渡（`DwmRegisterThumbnail` + `DWMWA_TRANSITIONS_FORCEDISABLED`）**；若目标窗口无法绑定真实缩略图则直接平滑回退原生切换，杜绝虚影闪屏。
+   - 主循环空闲轮询降至 `12ms`、首帧唤醒 `dt` 钳制为 `1/120s`，并缓存各屏幕的全屏/最大化检测结果（不再在 120Hz 动画每帧全量 `EnumWindows`），缩放与过渡丝滑跟手。
+   - 窗口关闭回归原生 Windows 11 丝滑淡出，避免叠加遮罩抢帧。
+3. **全面提升桌面图标与全套界面字体质感**：
+   - 为所有透明 DirectComposition 表面强制启用 **`D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`**（解决预乘 Alpha 下 ClearType 发虚/彩边锯齿）。
+   - 自动探测并优先选用 **`PingFang SC` → `HarmonyOS Sans SC` → `MiSans` → `Noto Sans SC` → `Segoe UI Variable Text` → `Microsoft YaHei UI`**。
+   - 桌面文件标签改用 **`IDWriteTextLayout` 精确排版与测量**：`400` 常规字重、`12px`、统一行高 `15.5`、长名自动 `…` 省略号、选中蓝底胶囊紧贴单/双行真实文字宽度，未选中改用 3 层柔和 Finder 环境阴影（告别生硬重影）。
+4. **Windows 11 系统冲突全面排查与修复**：
+   - **OneDrive 重定向桌面兼容**：改用 `SHGetKnownFolderPath(FOLDERID_Desktop / FOLDERID_PublicDesktop)` 读取真实桌面路径。
+   - **最大化窗口误判全屏修复**：`is_foreground_fullscreen` 排除 `QUNS_BUSY` 与带标准窗口边框的 `IsZoomed` 最大化应用，仅对真实 D3D/演示全屏自动隐藏。
+   - **防误触触发角**：默认关闭右上角触发角（避免悬停最大化窗口 `×` 误开 Spotlight），并在拖拽鼠标期间及双屏共享接缝边缘禁用触发角。
+   - **原生任务栏与资源管理器崩溃恢复**：`SetWinEventHook` 回调改为异步隐藏杜绝拖死 `explorer.exe`；监听 `TaskbarCreated` 自动补回系统托盘图标；显示器拓扑变化后退出自动走兜底工作区还原。
+   - **窗口交互与光标**：为全部浮窗补齐 `IDC_ARROW` 标准光标，桌面层支持 `WM_NCHITTEST` 自动穿透时钟/日历小组件区域，属性/回收站弹窗改用无主句柄确保始终置前；退出时调用 `DeregisterShellHookWindow`。
 
 ## 快捷键与安全恢复
 

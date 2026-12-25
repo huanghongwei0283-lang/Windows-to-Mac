@@ -16,17 +16,17 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, HWND_TOPMOST, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, RegisterClassW,
-    SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu,
-    WM_LBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetCursorPos, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_TOPALIGN, TrackPopupMenu, WM_LBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 use windows_numerics::Vector2;
 
 use crate::compositor::{make_brush, make_vertical_gradient};
-use crate::graphics::{GlassSurface, GraphicsCore};
+use crate::graphics::{GlassSurface, GraphicsCore, best_ui_font_family};
 use crate::win_util::{MonitorMetrics, set_window_click_through};
 
 pub enum MenuBarAction {
@@ -99,6 +99,7 @@ impl TopMenuBar {
             lpfnWndProc: Some(menubar_wnd_proc),
             hInstance: hinstance,
             lpszClassName: class_name,
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
             ..Default::default()
         };
         unsafe {
@@ -900,9 +901,10 @@ fn make_format(
     weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
     align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
 ) -> Result<IDWriteTextFormat> {
+    let ui_font = HSTRING::from(best_ui_font_family(core));
     let fmt = unsafe {
         core.dwrite_factory.CreateTextFormat(
-            w!("Microsoft YaHei UI"),
+            PCWSTR(ui_font.as_ptr()),
             None,
             weight,
             DWRITE_FONT_STYLE_NORMAL,

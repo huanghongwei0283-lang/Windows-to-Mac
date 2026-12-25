@@ -1,10 +1,10 @@
-# SilkDock v0.4 示例配置 (config.example.toml)
+# SilkDock v0.5 示例配置 (config.example.toml)
 # 首次运行会自动生成到 %APPDATA%\SilkDock\config.toml
 # 修改后右键点击系统托盘图标或左上角圆球菜单 →「重新加载配置文件」即时生效。
-# 旧版 v0.1 / v0.2 / v0.3 配置完全兼容，新增字段会自动采用默认值。
+# 旧版 v0.1 / v0.2 / v0.3 / v0.4 配置完全兼容，新增字段会自动采用默认值。
 #
 # 快捷键:
-#   Alt + Space          打开 / 关闭 Spotlight 毛玻璃搜索浮窗
+#   Alt + Space              打开 / 关闭 Spotlight 毛玻璃搜索浮窗
 #   Ctrl + Alt + Shift + T   紧急切换 Windows 原生任务栏显隐（同步恢复工作区与桌面）
 # 命令行强制恢复:
 #   silkdock.exe --restore-taskbar --restore-desktop
@@ -75,7 +75,7 @@ hover_delay_ms = 240
 
 [window_animation]
 enabled = true
-duration_ms = 260
+duration_ms = 210
 
 [spotlight]
 enabled = true
@@ -85,7 +85,8 @@ hotkey_alt_space = true
 enabled = true
 dwell_ms = 180
 top_left = "mission_control"
-top_right = "spotlight"
+# 右上角默认关闭，避免鼠标悬停最大化窗口的「×」关闭按钮时误触发 Spotlight
+top_right = "none"
 bottom_left = "none"
 bottom_right = "show_desktop"
 

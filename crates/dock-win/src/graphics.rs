@@ -11,8 +11,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1CreateFactory,
-    ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext,
+    ID2D1Factory1,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
@@ -22,7 +23,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory,
+    DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -37,7 +38,7 @@ use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICom
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
 };
-use windows::core::{BOOL, Interface, Result};
+use windows::core::{BOOL, HSTRING, Interface, PCWSTR, Result};
 use windows_numerics::{Vector2, Vector3};
 
 /// Single shared GPU/Composition/Direct2D/DirectWrite device context for all SilkDock surfaces.
@@ -93,6 +94,38 @@ impl GraphicsCore {
     pub fn clone_dispatcher(&self) -> DispatcherQueueController {
         self._dispatcher.clone()
     }
+}
+
+/// Picks the sharpest installed macOS-grade Chinese/UI font family on Windows.
+pub fn best_ui_font_family(core: &GraphicsCore) -> String {
+    const CANDIDATES: &[&str] = &[
+        "PingFang SC",
+        "HarmonyOS Sans SC",
+        "MiSans",
+        "Noto Sans SC",
+        "Segoe UI Variable Text",
+        "Microsoft YaHei UI",
+    ];
+    let mut collection: Option<IDWriteFontCollection> = None;
+    let got = unsafe {
+        core.dwrite_factory
+            .GetSystemFontCollection(&mut collection, false)
+    };
+    if got.is_ok()
+        && let Some(col) = collection
+    {
+        for &name in CANDIDATES {
+            let wide = HSTRING::from(name);
+            let mut idx: u32 = 0;
+            let mut exists = BOOL(0);
+            if unsafe { col.FindFamilyName(PCWSTR(wide.as_ptr()), &mut idx, &mut exists) }.is_ok()
+                && exists.as_bool()
+            {
+                return name.to_string();
+            }
+        }
+    }
+    "Microsoft YaHei UI".to_string()
 }
 
 /// Reusable frosted-glass `Windows.UI.Composition` surface with a Direct2D 1.1 overlay swapchain.
@@ -363,6 +396,8 @@ impl GlassSurface {
         unsafe {
             self.d2d_context.SetDpi(dpi, dpi);
             self.d2d_context.SetTarget(&target_bitmap);
+            self.d2d_context
+                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         }
         Ok(())
     }
@@ -513,6 +548,8 @@ impl OverlaySurface {
         unsafe {
             self.d2d_context.SetDpi(dpi, dpi);
             self.d2d_context.SetTarget(&target_bitmap);
+            self.d2d_context
+                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         }
         Ok(())
     }

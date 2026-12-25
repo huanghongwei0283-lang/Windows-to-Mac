@@ -20,16 +20,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST, RegisterClassW,
-    SW_HIDE, SW_SHOW, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE,
-    WM_ACTIVATE, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WNDCLASSW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST, IDC_ARROW,
+    LoadCursorW, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 use windows_numerics::Vector2;
 
 use crate::compositor::{make_brush, make_vertical_gradient};
-use crate::graphics::{GlassSurface, GraphicsCore};
+use crate::graphics::{GlassSurface, GraphicsCore, best_ui_font_family};
 use crate::win_util::MonitorMetrics;
 
 const MODAL_W: f32 = 600.0;
@@ -84,6 +85,7 @@ impl SpotlightModal {
             lpfnWndProc: Some(spotlight_wnd_proc),
             hInstance: hinstance,
             lpszClassName: class_name,
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
             ..Default::default()
         };
         unsafe {
@@ -157,7 +159,7 @@ impl SpotlightModal {
         let y = monitor.top + (monitor.height as f32 * 0.22) as i32;
         self.pos_phys = (x, y);
         unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w_px, h_px, Default::default());
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w_px, h_px, SWP_NOACTIVATE);
         }
         let _ = self.surface.resize(w_px as u32, h_px as u32, monitor.scale);
         self.last_draw_hash = 0;
@@ -677,9 +679,10 @@ fn make_fmt(
     weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
     align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
 ) -> Result<IDWriteTextFormat> {
+    let ui_font = HSTRING::from(best_ui_font_family(core));
     let fmt = unsafe {
         core.dwrite_factory.CreateTextFormat(
-            w!("Microsoft YaHei UI"),
+            PCWSTR(ui_font.as_ptr()),
             None,
             weight,
             DWRITE_FONT_STYLE_NORMAL,
