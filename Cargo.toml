@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/dock-core", "crates/dock-win"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = true
+# Keep unwind enabled so the panic hook always runs to restore the native taskbar.
+panic = "unwind"

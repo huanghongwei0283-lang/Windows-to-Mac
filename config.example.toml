@@ -1,0 +1,79 @@
+# SilkDock 示例配置 (config.example.toml)
+# 首次运行会自动生成到 %APPDATA%\SilkDock\config.toml
+# 修改后右键点击系统托盘的 SilkDock 图标 →「重新加载配置文件 (config.toml)」即可生效。
+#
+# 紧急恢复 Windows 原生任务栏快捷键: Ctrl + Alt + Shift + T
+# 或命令行执行: silkdock.exe --restore-taskbar
+
+[appearance]
+# 基础图标尺寸（逻辑像素，范围 28 ~ 96）
+icon_size = 50.0
+# 图标间距（逻辑像素）
+icon_gap = 8.0
+# 悬浮胶囊水平/垂直内边距
+pill_padding_x = 12.0
+pill_padding_y = 8.0
+# 悬浮胶囊圆角半径
+pill_corner_radius = 18.0
+# 距离屏幕底部的悬浮留白
+bottom_margin = 8.0
+# 主题模式: "auto"（跟随系统明暗主题）| "light" | "dark"
+theme = "auto"
+# 毛玻璃色调透明度（0.10 ~ 0.85，越低越透）
+glass_opacity = 0.42
+
+[animation]
+# 是否开启鼠标滑过鱼眼波浪放大
+magnification_enabled = true
+# 最大放大倍数（1.0 ~ 2.2）
+max_scale = 1.62
+# 放大波浪影响半径（以图标个数为单位）
+magnification_radius_icons = 2.5
+# 放大弹簧物理参数（刚度 stiffness / 阻尼 damping）
+scale_stiffness = 420.0
+scale_damping = 30.0
+# 布局重排弹簧物理参数
+layout_stiffness = 380.0
+layout_damping = 32.0
+# 自动隐藏/呼出弹簧参数
+hide_stiffness = 280.0
+hide_damping = 26.0
+# 是否开启点击/启动弹性跳动
+bounce_enabled = true
+# 启动弹跳高度（逻辑像素）
+bounce_height = 18.0
+
+[behavior]
+# 启动时是否隐藏 Windows 原生任务栏（退出或异常崩溃会自动恢复）
+hide_native_taskbar = true
+# 是否常驻自动隐藏（鼠标贴底呼出）
+auto_hide = false
+# 全屏游戏/视频时自动避让隐藏
+hide_on_fullscreen = true
+# 底部唤醒热区高度（逻辑像素）
+edge_reveal_px = 4.0
+# 是否在分隔线右侧显示未固定的运行中窗口
+show_running_unpinned = true
+# 是否显示悬停应用名称气泡
+show_tooltip = true
+
+# 固定应用列表（可自由增删）
+[[pinned]]
+name = "文件资源管理器"
+target = 'C:\Windows\explorer.exe'
+
+[[pinned]]
+name = "Microsoft Edge"
+target = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+
+[[pinned]]
+name = "Google Chrome"
+target = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+
+[[pinned]]
+name = "终端"
+target = 'wt.exe'
+
+[[pinned]]
+name = "记事本"
+target = 'C:\Windows\System32\notepad.exe'
