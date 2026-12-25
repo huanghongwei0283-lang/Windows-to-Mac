@@ -61,6 +61,7 @@ pub struct DockItemState {
     pub bounce: BounceState,
     pub tooltip_alpha: Spring,
     pub has_positioned: bool,
+    pub unread_badge: Option<u32>,
 }
 
 impl DockItemState {
@@ -76,9 +77,12 @@ pub struct DockModel {
     next_id: u64,
     cursor: Option<(f32, f32)>,
     in_fullscreen: bool,
+    has_maximized: bool,
+    dock_revealed_over_max: bool,
     monitor_logical_size: (f32, f32),
     hover_intensity: Spring,
     visibility_spring: Spring,
+    fade_spring: Spring,
     hovered_index: Option<usize>,
     last_frame: DockLayoutFrame,
     edge_revealed: bool,
@@ -94,9 +98,12 @@ impl DockModel {
             next_id: 1,
             cursor: None,
             in_fullscreen: false,
+            has_maximized: false,
+            dock_revealed_over_max: false,
             monitor_logical_size,
             hover_intensity: Spring::new(0.0),
             visibility_spring: Spring::new(initial_vis),
+            fade_spring: Spring::new(1.0),
             hovered_index: None,
             last_frame: DockLayoutFrame::default(),
             edge_revealed: false,
@@ -170,6 +177,7 @@ impl DockModel {
                 bounce: BounceState::default(),
                 tooltip_alpha: Spring::new(0.0),
                 has_positioned: false,
+                unread_badge: None,
             });
         }
         for app in pinned_apps {
@@ -193,6 +201,7 @@ impl DockModel {
                 bounce: BounceState::default(),
                 tooltip_alpha: Spring::new(0.0),
                 has_positioned: false,
+                unread_badge: None,
             });
         }
         // Keep any existing unpinned running items after the pinned section.
@@ -229,6 +238,7 @@ impl DockModel {
                     && existing.window_handles.contains(&fh)
                 {
                     existing.focused = true;
+                    existing.unread_badge = None;
                 }
                 if was_waiting_launch {
                     existing.bounce.cancel_launch();
@@ -259,6 +269,7 @@ impl DockModel {
                     bounce: BounceState::default(),
                     tooltip_alpha: Spring::new(0.0),
                     has_positioned: false,
+                    unread_badge: None,
                 });
             }
         }
@@ -267,7 +278,36 @@ impl DockModel {
         for item in &mut self.items {
             if !item.pinned && item.window_handles.is_empty() {
                 item.presence_spring.set_target(0.0);
+                item.unread_badge = None;
             }
+        }
+    }
+
+    pub fn set_unread_badge(&mut self, key: &AppKey, count: Option<u32>) {
+        if let Some(item) = self
+            .items
+            .iter_mut()
+            .find(|i| i.kind == DockItemKind::App && i.key == *key)
+        {
+            item.unread_badge = count;
+        }
+    }
+
+    pub fn clear_unread_badge(&mut self, key: &AppKey) {
+        self.set_unread_badge(key, None);
+    }
+
+    pub fn trigger_attention_bounce_by_key(&mut self, key: &AppKey) {
+        if !self.config.animation.bounce_enabled || !self.config.notifications.bounce_on_message {
+            return;
+        }
+        let height = self.config.animation.bounce_height;
+        if let Some(item) = self
+            .items
+            .iter_mut()
+            .find(|i| i.kind == DockItemKind::App && i.key == *key)
+        {
+            item.bounce.trigger(BounceMode::Attention, height);
         }
     }
 
@@ -288,6 +328,15 @@ impl DockModel {
         self.item_rect_by_id(item_id)
     }
 
+    pub fn item_rect_by_key(&self, key: &AppKey) -> Option<RectF> {
+        let item_id = self
+            .items
+            .iter()
+            .find(|item| item.key == *key)
+            .map(|item| item.id)?;
+        self.item_rect_by_id(item_id)
+    }
+
     pub fn trigger_bounce(&mut self, index: usize, mode: BounceMode) {
         if !self.config.animation.bounce_enabled {
             return;
@@ -299,8 +348,14 @@ impl DockModel {
     }
 
     /// Updates cursor coordinates in strip-local logical pixels.
-    pub fn update_cursor(&mut self, cursor: Option<(f32, f32)>, in_fullscreen: bool) {
+    pub fn update_cursor(
+        &mut self,
+        cursor: Option<(f32, f32)>,
+        in_fullscreen: bool,
+        has_maximized: bool,
+    ) {
         self.in_fullscreen = in_fullscreen;
+        self.has_maximized = has_maximized;
         self.cursor = cursor;
 
         let strip_h = self.strip_logical_height();
@@ -308,6 +363,8 @@ impl DockModel {
         let auto_hide = self.config.behavior.auto_hide;
 
         if hide_for_fullscreen {
+            self.dock_revealed_over_max = false;
+            self.fade_spring.set_target(1.0);
             let at_bottom_edge = cursor.is_some_and(|(_, y)| {
                 y >= strip_h - self.config.behavior.edge_reveal_px && y <= strip_h + 2.0
             });
@@ -327,6 +384,8 @@ impl DockModel {
             self.visibility_spring
                 .set_target(if self.edge_revealed { 1.0 } else { 0.0 });
         } else if auto_hide {
+            self.dock_revealed_over_max = false;
+            self.fade_spring.set_target(1.0);
             let at_bottom_edge = cursor.is_some_and(|(_, y)| {
                 y >= strip_h - self.config.behavior.edge_reveal_px && y <= strip_h + 2.0
             });
@@ -348,6 +407,38 @@ impl DockModel {
         } else {
             self.edge_revealed = true;
             self.visibility_spring.set_target(1.0);
+            if has_maximized {
+                let pill = self.last_frame.pill_rect;
+                let pill_left = pill.x - 8.0;
+                let pill_right = pill.right() + 8.0;
+                let at_pill_bottom_edge = cursor.is_some_and(|(x, y)| {
+                    x >= pill_left
+                        && x <= pill_right
+                        && y >= strip_h - 8.0
+                        && y <= strip_h + 2.0
+                });
+                if at_pill_bottom_edge {
+                    self.dock_revealed_over_max = true;
+                } else if self.dock_revealed_over_max {
+                    let inside_dock = cursor.is_some_and(|(x, y)| {
+                        self.last_frame
+                            .interactive_bounds
+                            .inflate(14.0, 18.0)
+                            .contains(x, y)
+                    });
+                    if !inside_dock {
+                        self.dock_revealed_over_max = false;
+                    }
+                }
+                self.fade_spring.set_target(if self.dock_revealed_over_max {
+                    1.0
+                } else {
+                    self.config.behavior.maximized_dock_opacity
+                });
+            } else {
+                self.dock_revealed_over_max = false;
+                self.fade_spring.set_target(1.0);
+            }
         }
     }
 
@@ -359,6 +450,9 @@ impl DockModel {
         let Some((x, y)) = cursor else {
             return false;
         };
+        if self.has_maximized && !self.dock_revealed_over_max && self.fade_spring.value < 0.55 {
+            return false;
+        }
         let strip_h = self.strip_logical_height();
         let should_allow_reveal = (self.config.behavior.auto_hide
             || (self.in_fullscreen && self.config.behavior.hide_on_fullscreen))
@@ -387,6 +481,7 @@ impl DockModel {
 
         let mut active = false;
         active |= self.visibility_spring.step(dt, hide_params);
+        active |= self.fade_spring.step(dt, SpringParams::new(300.0, 28.0));
 
         let strip_w = self.monitor_logical_size.0;
         let strip_h = self.strip_logical_height();
@@ -593,30 +688,34 @@ impl DockModel {
                 scale: s,
                 presence: p,
                 bounce_offset_y: bounce_y,
+                unread_badge: item.unread_badge,
             });
 
             cursor_x += slot_w;
             seen_visible = true;
         }
 
-        // Compute interactive union bounds for click-through toggling.
+        // Compute tight interactive union bounds (bottom extended to strip bottom only within pill span).
         let mut interactive_bounds = pill_rect;
         for item in &laid_out_items {
             interactive_bounds = interactive_bounds.union(item.icon_rect);
         }
-        interactive_bounds = interactive_bounds.inflate(6.0, 6.0);
+        interactive_bounds = interactive_bounds.inflate(2.0, 2.0);
+        let max_bottom = (strip_h + 2.0).max(interactive_bounds.bottom());
+        interactive_bounds.h = max_bottom - interactive_bounds.y;
 
         // Determine hovered item and update tooltip alpha springs.
         let mut hovered_layout_idx = None;
         if let Some((cx, cy)) = self.cursor
             && self.visibility_spring.value > 0.35
         {
+            let hit_bottom = (strip_h + 2.0).max(pill_rect.bottom() + 4.0);
             for (li, item) in laid_out_items.iter().enumerate() {
                 let hit = RectF::new(
                     item.icon_rect.x - 4.0,
                     item.icon_rect.y - 4.0,
                     item.icon_rect.w + 8.0,
-                    (pill_rect.bottom() - item.icon_rect.y + 4.0).max(item.icon_rect.h + 8.0),
+                    (hit_bottom - item.icon_rect.y + 4.0).max(item.icon_rect.h + 8.0),
                 );
                 if hit.contains(cx, cy) {
                     hovered_layout_idx = Some(li);
@@ -658,10 +757,61 @@ impl DockModel {
             tooltip,
             interactive_bounds,
             visibility: self.visibility_spring.value.clamp(0.0, 1.0),
+            opacity: self.fade_spring.value.clamp(0.0, 1.0),
         };
         self.last_frame = frame.clone();
         (frame, active)
     }
+}
+
+/// Extracts unread message counts from chat app window titles (e.g. `(3) 微信`, `QQ (12)`, `[5条新消息]`).
+/// Ignores values outside `1..=999` so years like `(2026)` do not trigger false badges.
+pub fn parse_unread_count_from_title(title: &str) -> Option<u32> {
+    let parse_valid = |s: &str| -> Option<u32> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let n = trimmed.parse::<u32>().ok()?;
+        (1..=999).contains(&n).then_some(n)
+    };
+
+    // Pattern 1: Chinese unread phrasing such as "5条新消息", "3条未读", "12 条未读".
+    for keyword in ["条新消息", "条未读", "条消息"] {
+        if let Some(idx) = title.find(keyword) {
+            let prefix = title[..idx].trim_end();
+            let digits: String = prefix
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if let Some(n) = parse_valid(&digits) {
+                return Some(n);
+            }
+        }
+    }
+
+    // Pattern 2: Bracketed numbers like (3), （3）, [12], 【5】.
+    for (open, close) in [('(', ')'), ('（', '）'), ('[', ']'), ('【', '】')] {
+        let mut rest = title;
+        while let Some(start) = rest.find(open) {
+            let after_open = &rest[start + open.len_utf8()..];
+            if let Some(end) = after_open.find(close) {
+                let inner = &after_open[..end];
+                if let Some(n) = parse_valid(inner) {
+                    return Some(n);
+                }
+                rest = &after_open[end + close.len_utf8()..];
+            } else {
+                break;
+            }
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -800,7 +950,7 @@ mod tests {
         let cy = center_item.icon_rect.y + center_item.icon_rect.h * 0.5;
         let rest_w = center_item.icon_rect.w;
 
-        model.update_cursor(Some((cx, cy)), false);
+        model.update_cursor(Some((cx, cy)), false, false);
         let mut hover_frame = rest_frame.clone();
         for _ in 0..120 {
             let (f, _) = model.step(1.0 / 60.0);
@@ -810,5 +960,78 @@ mod tests {
         assert!(hover_frame.items[1].icon_rect.w > rest_w * 1.4);
         assert!(hover_frame.items[1].icon_rect.y < hover_frame.pill_rect.y);
         assert!(hover_frame.tooltip.is_some());
+    }
+
+    #[test]
+    fn parse_unread_title_patterns() {
+        assert_eq!(parse_unread_count_from_title("(3) 微信"), Some(3));
+        assert_eq!(parse_unread_count_from_title("QQ (12)"), Some(12));
+        assert_eq!(parse_unread_count_from_title("微信 [5条新消息]"), Some(5));
+        assert_eq!(parse_unread_count_from_title("飞书 7 条未读"), Some(7));
+        assert_eq!(parse_unread_count_from_title("（9）钉钉"), Some(9));
+        assert_eq!(parse_unread_count_from_title("【4】消息"), Some(4));
+        assert_eq!(parse_unread_count_from_title("Report (2026)"), None);
+        assert_eq!(parse_unread_count_from_title("Explorer"), None);
+        assert_eq!(parse_unread_count_from_title("(0) Empty"), None);
+    }
+
+    #[test]
+    fn fitts_law_bottom_edge_hits_icon_and_side_stays_clear() {
+        let mut model = DockModel::new(sample_config(), (1920.0, 1080.0));
+        let (frame, _) = model.step(0.0);
+        let item = &frame.items[1];
+        assert_eq!(
+            frame.hit_test(item.icon_rect.center_x(), frame.strip_height - 0.5),
+            Some(1)
+        );
+        // Far away from the pill stays completely click-through.
+        assert!(!model.is_cursor_interactive(Some((100.0, frame.strip_height - 10.0))));
+    }
+
+    #[test]
+    fn maximized_window_fades_dock_and_bottom_edge_reveals() {
+        let mut model = DockModel::new(sample_config(), (1920.0, 1080.0));
+        let (frame0, _) = model.step(0.0);
+        let cx = frame0.items[1].icon_rect.center_x();
+        let strip_h = model.strip_logical_height();
+
+        // Cursor away from bottom edge with a maximized window fades dock and disables interaction.
+        model.update_cursor(Some((cx, 0.0)), false, true);
+        let mut faded = frame0.clone();
+        for _ in 0..120 {
+            let (f, _) = model.step(1.0 / 60.0);
+            faded = f;
+        }
+        assert!(faded.opacity < 0.25);
+        assert!(!model.is_cursor_interactive(Some((cx, frame0.pill_rect.y + 10.0))));
+        assert_eq!(faded.hit_test(cx, frame0.pill_rect.y + 10.0), None);
+
+        // Touching the bottom edge within the pill span reveals it cleanly.
+        model.update_cursor(Some((cx, strip_h - 1.0)), false, true);
+        let mut revealed = faded;
+        for _ in 0..120 {
+            let (f, _) = model.step(1.0 / 60.0);
+            revealed = f;
+        }
+        assert!(revealed.opacity > 0.95);
+        assert!(model.is_cursor_interactive(Some((cx, strip_h - 1.0))));
+        assert_eq!(revealed.hit_test(cx, strip_h - 1.0), Some(1));
+    }
+
+    #[test]
+    fn focusing_app_clears_unread_badge() {
+        let mut model = DockModel::new(sample_config(), (1920.0, 1080.0));
+        let running = vec![RunningWindowGroup {
+            key: AppKey::from_exe_path("chrome.exe"),
+            label: "Chrome".into(),
+            exe_path: "chrome.exe".into(),
+            hwnds: vec![77],
+        }];
+        model.sync_running_windows(&running, None);
+        model.set_unread_badge(&AppKey::from_exe_path("chrome.exe"), Some(4));
+        assert_eq!(model.items[1].unread_badge, Some(4));
+
+        model.sync_running_windows(&running, Some(77));
+        assert_eq!(model.items[1].unread_badge, None);
     }
 }

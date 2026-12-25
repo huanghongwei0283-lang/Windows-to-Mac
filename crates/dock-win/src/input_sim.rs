@@ -5,9 +5,12 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_D,
-    VK_I, VK_LWIN, VK_TAB, VK_X,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_A,
+    VK_B, VK_D, VK_I, VK_LWIN, VK_TAB, VK_X,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+use windows::core::w;
 
 const CF_UNICODETEXT: u32 = 13;
 
@@ -63,6 +66,27 @@ pub fn toggle_show_desktop() {
 
 pub fn open_windows_settings() {
     send_win_combo(VK_I);
+}
+
+pub fn open_quick_settings() {
+    send_win_combo(VK_A);
+}
+
+pub fn open_system_tray_overflow() {
+    send_win_combo(VK_B);
+}
+
+pub fn open_safe_remove_hardware() {
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            w!("RunDll32.exe"),
+            w!("shell32.dll,Control_RunDLL hotplug.dll"),
+            None,
+            SW_SHOW,
+        );
+    }
 }
 
 pub fn lock_workstation() {

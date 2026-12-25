@@ -1,11 +1,11 @@
-# SilkDock v0.2 示例配置 (config.example.toml)
+# SilkDock v0.3 示例配置 (config.example.toml)
 # 首次运行会自动生成到 %APPDATA%\SilkDock\config.toml
 # 修改后右键点击系统托盘图标或左上角圆球菜单 →「重新加载配置文件」即时生效。
-# 旧版 v0.1 配置完全兼容，新增字段会自动采用默认值。
+# 旧版 v0.1 / v0.2 配置完全兼容，新增字段会自动采用默认值。
 #
 # 快捷键:
 #   Alt + Space          打开 / 关闭 Spotlight 毛玻璃搜索浮窗
-#   Ctrl + Alt + Shift + T   紧急切换 Windows 原生任务栏显隐
+#   Ctrl + Alt + Shift + T   紧急切换 Windows 原生任务栏显隐（同步恢复工作区）
 # 命令行强制恢复:
 #   silkdock.exe --restore-taskbar --restore-desktop
 
@@ -25,8 +25,10 @@ bottom_margin = 8.0
 theme = "auto"
 # 毛玻璃透明度（0.10 ~ 0.85，越低越透）
 glass_opacity = 0.42
-# 图标风格: "macos_gloss"（macOS 圆角方片底座 + 镜面高光 + 阴影）| "raw"（原图直出）
+# 图标风格: "macos_gloss"（Apple 圆角方片规范，无雾面眩光）| "raw"（原图直出）
 icon_style = "macos_gloss"
+# 内置 Apple 精绘矢量图标（开始按钮、访达、备忘录、终端/PowerShell）
+apple_builtin_icons = true
 
 [animation]
 magnification_enabled = true
@@ -48,16 +50,34 @@ hide_on_fullscreen = true
 edge_reveal_px = 4.0
 show_running_unpinned = true
 show_tooltip = true
-# Dock 最左侧保留带光泽感的 Windows「开始」按钮（左键开开始菜单，右键开 Win+X）
+# Dock 最左侧保留 Apple 风格 Windows「开始」按钮（左键开开始菜单，右键开 Win+X）
 show_start_button = true
 # 退出或异常崩溃时自动恢复被隐藏的桌面图标
 restore_desktop_icons_on_exit = true
+# 隐藏原生任务栏后扩展显示器工作区至 100% 全屏高度（消除最大化底部空白）
+expand_work_area = true
+# 有窗口最大化时底部 Dock 自动淡化至此透明度（移到屏幕底边缘唤醒）
+maximized_dock_opacity = 0.16
+# 接管系统生硬的最小化/恢复动画，退出或崩溃时自动还原
+disable_os_window_anim = true
 
 [menubar]
 enabled = true
 height = 28.0
 hide_on_fullscreen = true
 show_battery = true
+# 有窗口最大化时顶部菜单栏自动淡化至此透明度（移到顶边缘唤醒，不挡右上角关闭按钮）
+maximized_opacity = 0.06
+# 右上角 Apple 风格控制中心开关（包含系统托盘、后台任务与快捷设置）
+show_control_center = true
+# 插入 U 盘 / 移动设备时自动在顶部菜单栏显示安全弹出图标
+show_usb_eject = true
+
+[notifications]
+# 开启 QQ / 微信 / 钉钉 / 飞书等新消息红点角标、弹跳与顶栏提示胶囊
+enabled = true
+bounce_on_message = true
+menubar_toast_secs = 6
 
 [preview]
 enabled = true
@@ -86,7 +106,7 @@ enabled = true
 hide_desktop_icons = false
 
 [[pinned]]
-name = "文件资源管理器"
+name = "访达"
 target = 'C:\Windows\explorer.exe'
 
 [[pinned]]
@@ -102,5 +122,5 @@ name = "终端"
 target = 'wt.exe'
 
 [[pinned]]
-name = "记事本"
+name = "备忘录"
 target = 'C:\Windows\System32\notepad.exe'

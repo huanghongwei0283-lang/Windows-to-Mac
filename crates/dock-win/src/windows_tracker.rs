@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use dock_core::{AppKey, RunningWindowGroup};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -16,10 +16,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, WM_APP,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
-use windows::Win32::Foundation::RECT;
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 pub const WM_APP_WINDOWS_CHANGED: u32 = WM_APP + 20;
+pub const WM_APP_WINDOW_MINIMIZED: u32 = WM_APP + 21;
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
 const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
@@ -57,8 +57,8 @@ pub struct WindowEventHooks {
 }
 
 impl WindowEventHooks {
-    pub fn install(dock_hwnd: HWND) -> Self {
-        NOTIFY_HWND.store(dock_hwnd.0 as isize, Ordering::SeqCst);
+    pub fn install(host_hwnd: HWND) -> Self {
+        NOTIFY_HWND.store(host_hwnd.0 as isize, Ordering::SeqCst);
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         let ranges: &[(u32, u32)] = &[
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
@@ -93,7 +93,7 @@ impl Drop for WindowEventHooks {
 
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
-    _event: u32,
+    event: u32,
     hwnd: HWND,
     id_object: i32,
     id_child: i32,
@@ -106,18 +106,31 @@ unsafe extern "system" fn win_event_proc(
     if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
         return;
     }
+    if event == EVENT_SYSTEM_MINIMIZESTART {
+        let target = NOTIFY_HWND.load(Ordering::SeqCst);
+        if target != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(target as *mut _)),
+                    WM_APP_WINDOW_MINIMIZED,
+                    WPARAM(hwnd.0 as usize),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
     mark_windows_dirty();
 }
 
 struct EnumContext {
-    dock_hwnd: HWND,
+    own_pid: u32,
     groups: Vec<RunningWindowGroup>,
     index_by_key: HashMap<String, usize>,
 }
 
-pub fn enumerate_running_groups(dock_hwnd: HWND) -> (Vec<RunningWindowGroup>, Option<usize>) {
+pub fn enumerate_running_groups(own_pid: u32) -> (Vec<RunningWindowGroup>, Option<usize>) {
     let mut ctx = EnumContext {
-        dock_hwnd,
+        own_pid,
         groups: Vec::new(),
         index_by_key: HashMap::new(),
     };
@@ -130,7 +143,7 @@ pub fn enumerate_running_groups(dock_hwnd: HWND) -> (Vec<RunningWindowGroup>, Op
     }
 
     let fg = unsafe { GetForegroundWindow() };
-    let focused_hwnd = if !fg.is_invalid() && fg != dock_hwnd {
+    let focused_hwnd = if !fg.is_invalid() && window_pid(fg) != own_pid {
         Some(fg.0 as usize)
     } else {
         None
@@ -139,9 +152,50 @@ pub fn enumerate_running_groups(dock_hwnd: HWND) -> (Vec<RunningWindowGroup>, Op
     (ctx.groups, focused_hwnd)
 }
 
+pub fn get_window_title_and_rect(hwnd_raw: usize) -> (String, Option<RECT>) {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    if hwnd.is_invalid() {
+        return (String::new(), None);
+    }
+    let title = window_title(hwnd);
+    let mut rect = RECT::default();
+    let r = if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+        && rect.right > rect.left
+        && rect.bottom > rect.top
+    {
+        Some(rect)
+    } else {
+        None
+    };
+    (title, r)
+}
+
+pub fn query_hwnd_exe_and_title(hwnd: HWND) -> Option<(String, String)> {
+    if hwnd.is_invalid() {
+        return None;
+    }
+    let class_name = window_class_name(hwnd);
+    let pid = if class_name == "ApplicationFrameWindow" {
+        find_uwp_child_pid(hwnd).unwrap_or_else(|| window_pid(hwnd))
+    } else {
+        window_pid(hwnd)
+    };
+    let exe_path = query_process_exe_path(pid)?;
+    let label = friendly_app_label(&exe_path, hwnd);
+    Some((exe_path, label))
+}
+
+pub fn is_desktop_window(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let cls = window_class_name(hwnd);
+    matches!(cls.as_str(), "Progman" | "WorkerW")
+}
+
 unsafe extern "system" fn enum_top_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let ctx = unsafe { &mut *(lparam.0 as *mut EnumContext) };
-    if hwnd.is_invalid() || hwnd == ctx.dock_hwnd {
+    if hwnd.is_invalid() || window_pid(hwnd) == ctx.own_pid {
         return BOOL(1);
     }
     if !is_taskbar_window(hwnd) {
@@ -170,7 +224,6 @@ unsafe extern "system" fn enum_top_window_proc(hwnd: HWND, lparam: LPARAM) -> BO
         return BOOL(1);
     };
 
-    // Skip ApplicationFrameHost wrapper if child CoreWindow wasn't found yet (suspended UWP).
     let key = AppKey::from_exe_path(&exe_path);
     if key.as_str().is_empty() || key.as_str() == "applicationframehost.exe" {
         return BOOL(1);
@@ -235,7 +288,7 @@ fn is_taskbar_window(hwnd: HWND) -> bool {
     title_len > 0 || is_app_window
 }
 
-fn window_class_name(hwnd: HWND) -> String {
+pub fn window_class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 128];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
     if len <= 0 {
@@ -257,7 +310,7 @@ fn window_title(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..copied as usize])
 }
 
-fn window_pid(hwnd: HWND) -> u32 {
+pub fn window_pid(hwnd: HWND) -> u32 {
     let mut pid: u32 = 0;
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -298,7 +351,7 @@ unsafe extern "system" fn enum_uwp_child_proc(child: HWND, lparam: LPARAM) -> BO
     BOOL(1)
 }
 
-fn query_process_exe_path(pid: u32) -> Option<String> {
+pub fn query_process_exe_path(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
@@ -324,18 +377,22 @@ fn query_process_exe_path(pid: u32) -> Option<String> {
 }
 
 fn friendly_app_label(exe_path: &str, hwnd: HWND) -> String {
-    let stem = exe_path
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(exe_path)
+    let file_name = exe_path.rsplit(['\\', '/']).next().unwrap_or(exe_path);
+    let stem = file_name
         .strip_suffix(".exe")
-        .or_else(|| {
-            exe_path
-                .rsplit(['\\', '/'])
-                .next()
-                .and_then(|s| s.strip_suffix(".EXE"))
-        })
-        .unwrap_or(exe_path);
+        .or_else(|| file_name.strip_suffix(".EXE"))
+        .unwrap_or(file_name);
+
+    match stem.to_ascii_lowercase().as_str() {
+        "wechat" | "weixin" => return "微信".to_string(),
+        "qq" => return "QQ".to_string(),
+        "tim" => return "TIM".to_string(),
+        "dingtalk" => return "钉钉".to_string(),
+        "feishu" | "lark" => return "飞书".to_string(),
+        "explorer" => return "访达".to_string(),
+        "notepad" => return "备忘录".to_string(),
+        _ => {}
+    }
 
     if !stem.is_empty() && stem.len() <= 24 {
         let mut chars = stem.chars();

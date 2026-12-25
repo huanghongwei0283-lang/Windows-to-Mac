@@ -78,6 +78,7 @@ pub struct ItemLayout {
     pub scale: f32,
     pub presence: f32,
     pub bounce_offset_y: f32,
+    pub unread_badge: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -88,7 +89,7 @@ pub struct TooltipLayout {
     pub alpha: f32,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DockLayoutFrame {
     pub strip_width: f32,
     pub strip_height: f32,
@@ -100,19 +101,39 @@ pub struct DockLayoutFrame {
     pub tooltip: Option<TooltipLayout>,
     pub interactive_bounds: RectF,
     pub visibility: f32,
+    pub opacity: f32,
+}
+
+impl Default for DockLayoutFrame {
+    fn default() -> Self {
+        Self {
+            strip_width: 0.0,
+            strip_height: 0.0,
+            pill_rect: RectF::default(),
+            pill_corner_radius: 0.0,
+            separator_x: None,
+            items: Vec::new(),
+            hovered_index: None,
+            tooltip: None,
+            interactive_bounds: RectF::default(),
+            visibility: 0.0,
+            opacity: 1.0,
+        }
+    }
 }
 
 impl DockLayoutFrame {
     pub fn hit_test(&self, x: f32, y: f32) -> Option<usize> {
-        if self.visibility < 0.25 {
+        if self.visibility < 0.25 || self.opacity < 0.45 {
             return None;
         }
+        let bottom = (self.strip_height + 2.0).max(self.pill_rect.bottom() + 4.0);
         for (idx, item) in self.items.iter().enumerate() {
             let slot_rect = RectF::new(
                 item.icon_rect.x - 4.0,
                 item.icon_rect.y - 4.0,
                 item.icon_rect.w + 8.0,
-                (self.pill_rect.bottom() - item.icon_rect.y + 4.0).max(item.icon_rect.h + 8.0),
+                (bottom - item.icon_rect.y + 4.0).max(item.icon_rect.h + 8.0),
             );
             if slot_rect.contains(x, y) {
                 return Some(idx);

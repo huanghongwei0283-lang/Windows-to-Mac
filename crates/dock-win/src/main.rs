@@ -5,7 +5,11 @@ mod app;
 #[cfg(windows)]
 mod compositor;
 #[cfg(windows)]
+mod control_center;
+#[cfg(windows)]
 mod desktop;
+#[cfg(windows)]
+mod devices;
 #[cfg(windows)]
 mod fullscreen;
 #[cfg(windows)]
@@ -49,6 +53,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--restore-taskbar") {
         taskbar::restore_native_taskbar_always();
+        taskbar::restore_work_area_fallback();
         if !args.iter().any(|a| a == "--restore-desktop") {
             return;
         }

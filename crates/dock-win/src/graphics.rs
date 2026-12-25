@@ -111,6 +111,7 @@ pub struct GlassSurface {
     phys_height: u32,
     dpi_scale: f32,
     last_tint: Option<Color>,
+    last_opacity: f32,
     pub has_host_backdrop: bool,
 }
 
@@ -208,10 +209,20 @@ impl GlassSurface {
             phys_height: h_px,
             dpi_scale: dpi_scale.max(0.5),
             last_tint: None,
+            last_opacity: 1.0,
             has_host_backdrop,
         };
         this.bind_backbuffer_target()?;
         Ok(this)
+    }
+
+    pub fn set_opacity(&mut self, opacity: f32) -> Result<()> {
+        let op = opacity.clamp(0.0, 1.0);
+        if (op - self.last_opacity).abs() > 0.002 {
+            self.root.SetOpacity(op)?;
+            self.last_opacity = op;
+        }
+        Ok(())
     }
 
     pub fn d2d(&self) -> &ID2D1DeviceContext {

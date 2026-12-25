@@ -26,7 +26,6 @@ use windows::core::{HSTRING, PCWSTR};
 const SHIL_EXTRALARGE: i32 = 2;
 const SHIL_JUMBO: i32 = 4;
 const MAX_CACHED_ICONS: usize = 64;
-const DEFAULT_ACCENT_RGB: [f32; 3] = [0.52, 0.62, 0.78];
 
 struct IconPixels {
     width: u32,
@@ -37,8 +36,8 @@ struct IconPixels {
 #[derive(Clone)]
 pub struct CachedIcon {
     pub bitmap: Option<ID2D1Bitmap1>,
-    pub accent_rgb: [f32; 3],
     pub is_full_bleed: bool,
+    pub is_mostly_light: bool,
 }
 
 struct OwnedIcon(HICON);
@@ -110,18 +109,18 @@ impl IconCache {
         }
 
         let icon = if let Some(pixels) = extract_best_icon_pixels(exe_path, fallback_hwnd) {
-            let (accent_rgb, is_full_bleed) = analyze_icon_pixels(&pixels);
+            let (is_full_bleed, is_mostly_light) = analyze_icon_pixels(&pixels);
             let bitmap = create_d2d_bitmap(ctx, &pixels);
             CachedIcon {
                 bitmap,
-                accent_rgb,
                 is_full_bleed,
+                is_mostly_light,
             }
         } else {
             CachedIcon {
                 bitmap: None,
-                accent_rgb: DEFAULT_ACCENT_RGB,
                 is_full_bleed: false,
+                is_mostly_light: false,
             }
         };
 
@@ -171,13 +170,13 @@ fn extract_best_icon_pixels(exe_path: &str, fallback_hwnd: Option<usize>) -> Opt
     if !exe_path.is_empty() && Path::new(exe_path).exists() {
         // 1. Prefer Windows 11 modern IShellItemImageFactory (256x256 crisp alpha icons).
         if let Some(pixels) = extract_shell_item_factory_icon(exe_path) {
-            return Some(crop_legacy_jumbo_padding(pixels));
+            return Some(trim_transparent_padding(crop_legacy_jumbo_padding(pixels)));
         }
         // 2. Fallback to SHGetImageList (SHIL_JUMBO / SHIL_EXTRALARGE).
         if let Some(icon) = extract_shell_icon(exe_path)
             && let Some(pixels) = hicon_to_premultiplied_bgra(icon.0)
         {
-            return Some(crop_legacy_jumbo_padding(pixels));
+            return Some(trim_transparent_padding(crop_legacy_jumbo_padding(pixels)));
         }
     }
 
@@ -187,7 +186,7 @@ fn extract_best_icon_pixels(exe_path: &str, fallback_hwnd: Option<usize>) -> Opt
         if let Some(hicon) = get_window_icon(hwnd)
             && let Some(pixels) = hicon_to_premultiplied_bgra(hicon)
         {
-            return Some(crop_legacy_jumbo_padding(pixels));
+            return Some(trim_transparent_padding(crop_legacy_jumbo_padding(pixels)));
         }
     }
 
@@ -434,13 +433,13 @@ fn hicon_to_premultiplied_bgra(hicon: HICON) -> Option<IconPixels> {
     })
 }
 
-/// Samples dominant saturated accent RGB and detects full-bleed square/rounded icons.
-fn analyze_icon_pixels(pixels: &IconPixels) -> ([f32; 3], bool) {
-    let mut sum_r = 0.0_f64;
-    let mut sum_g = 0.0_f64;
-    let mut sum_b = 0.0_f64;
-    let mut sum_w = 0.0_f64;
+/// Detects full-bleed square/rounded icons and flags mostly pale/white icons
+/// so they receive a sleek dark graphite Apple squircle plate.
+fn analyze_icon_pixels(pixels: &IconPixels) -> (bool, bool) {
     let mut opaque_count: usize = 0;
+    let mut luma_sum = 0.0_f64;
+    let mut sat_sum = 0.0_f64;
+    let mut vis_count: usize = 0;
 
     let step = ((pixels.width.max(pixels.height)) / 64).max(1) as usize;
     let mut sampled: usize = 0;
@@ -460,7 +459,6 @@ fn analyze_icon_pixels(pixels: &IconPixels) -> ([f32; 3], bool) {
             }
             if a > 64 {
                 let af = a as f32 / 255.0;
-                // Un-premultiply safely for hue/saturation weighting.
                 let rf = (r as f32 / 255.0 / af).clamp(0.0, 1.0);
                 let gf = (g as f32 / 255.0 / af).clamp(0.0, 1.0);
                 let bf = (b as f32 / 255.0 / af).clamp(0.0, 1.0);
@@ -471,37 +469,34 @@ fn analyze_icon_pixels(pixels: &IconPixels) -> ([f32; 3], bool) {
                 } else {
                     0.0
                 };
-                // Favor vibrant mid-bright pixels over flat white/black backgrounds.
-                if sat > 0.14 && max_c > 0.18 && min_c < 0.88 {
-                    let w = (sat * sat * af * (0.4 + 0.6 * max_c)) as f64;
-                    sum_r += rf as f64 * w;
-                    sum_g += gf as f64 * w;
-                    sum_b += bf as f64 * w;
-                    sum_w += w;
-                }
+                let luma = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
+                luma_sum += luma as f64;
+                sat_sum += sat as f64;
+                vis_count += 1;
             }
             x += step;
         }
         y += step;
     }
 
-    let accent = if sum_w > 0.5 {
-        [
-            (sum_r / sum_w) as f32,
-            (sum_g / sum_w) as f32,
-            (sum_b / sum_w) as f32,
-        ]
-    } else {
-        DEFAULT_ACCENT_RGB
-    };
-
     let fill_ratio = if sampled > 0 {
         opaque_count as f32 / sampled as f32
     } else {
         0.0
     };
-    let is_full_bleed = fill_ratio > 0.78;
-    (accent, is_full_bleed)
+    let is_full_bleed = fill_ratio > 0.72;
+    let avg_luma = if vis_count > 0 {
+        luma_sum / vis_count as f64
+    } else {
+        0.5
+    };
+    let avg_sat = if vis_count > 0 {
+        sat_sum / vis_count as f64
+    } else {
+        0.0
+    };
+    let is_mostly_light = avg_luma > 0.78 && avg_sat < 0.25;
+    (is_full_bleed, is_mostly_light)
 }
 
 fn crop_legacy_jumbo_padding(pixels: IconPixels) -> IconPixels {
@@ -543,5 +538,65 @@ fn crop_legacy_jumbo_padding(pixels: IconPixels) -> IconPixels {
         width: side,
         height: side,
         bgra: cropped,
+    }
+}
+
+/// Crops excessive transparent margins into a centered square with ~6% margin so
+/// small/padded Windows icons render at the same optical scale as modern app icons.
+fn trim_transparent_padding(pixels: IconPixels) -> IconPixels {
+    let w = pixels.width;
+    let h = pixels.height;
+    if w < 24 || h < 24 {
+        return pixels;
+    }
+
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+
+    for y in 0..h {
+        let row_start = (y * w * 4) as usize;
+        for x in 0..w {
+            if pixels.bgra[row_start + (x as usize) * 4 + 3] > 16 {
+                found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+
+    if !found {
+        return pixels;
+    }
+
+    let bw = max_x - min_x + 1;
+    let bh = max_y - min_y + 1;
+    let max_dim = bw.max(bh);
+    let canvas_dim = w.max(h);
+    if max_dim as f32 > canvas_dim as f32 * 0.78 {
+        return pixels;
+    }
+
+    let pad = ((max_dim as f32) * 0.06).round() as u32;
+    let side = (max_dim + pad * 2).max(16);
+    let dst_off_x = (side - bw) / 2;
+    let dst_off_y = (side - bh) / 2;
+
+    let mut out = vec![0u8; (side * side * 4) as usize];
+    for sy in 0..bh {
+        let src_row = (((min_y + sy) * w + min_x) * 4) as usize;
+        let dst_row = (((dst_off_y + sy) * side + dst_off_x) * 4) as usize;
+        let bytes = (bw * 4) as usize;
+        out[dst_row..dst_row + bytes].copy_from_slice(&pixels.bgra[src_row..src_row + bytes]);
+    }
+
+    IconPixels {
+        width: side,
+        height: side,
+        bgra: out,
     }
 }

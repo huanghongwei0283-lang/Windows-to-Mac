@@ -12,15 +12,16 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowPlacement, GetWindowRect,
     HWND_TOPMOST, RegisterClassW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SWP_NOACTIVATE,
-    SetForegroundWindow, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Result, w};
 
@@ -36,6 +37,7 @@ const MAX_SNAP_WIDTH: i32 = 720;
 enum GenieDirection {
     Minimize,
     Restore,
+    OpenZoom,
 }
 
 struct SnapshotEntry {
@@ -87,6 +89,7 @@ impl GenieAnimator {
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP
+                    | WS_EX_LAYERED
                     | WS_EX_TOOLWINDOW
                     | WS_EX_NOACTIVATE
                     | WS_EX_TOPMOST
@@ -148,12 +151,35 @@ impl GenieAnimator {
         );
     }
 
+    pub fn ensure_monitor(&mut self, monitor: MonitorMetrics) {
+        if self.monitor != monitor {
+            self.monitor = monitor;
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    monitor.left,
+                    monitor.top,
+                    monitor.width,
+                    monitor.height,
+                    SWP_NOACTIVATE,
+                );
+            }
+            let _ = self.surface.resize(
+                monitor.width as u32,
+                monitor.height as u32,
+                monitor.scale,
+            );
+        }
+    }
+
     pub fn is_animating(&self) -> bool {
         self.active.is_some()
     }
 
     pub fn start_minimize(
         &mut self,
+        monitor: MonitorMetrics,
         target_hwnd: usize,
         icon_screen_rect: RectF,
         duration_ms: u32,
@@ -167,15 +193,46 @@ impl GenieAnimator {
             }
             return;
         }
+        self.start_minimize_from_rect(
+            monitor,
+            target_hwnd,
+            rect,
+            icon_screen_rect,
+            false,
+            duration_ms,
+            now,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_minimize_from_rect(
+        &mut self,
+        monitor: MonitorMetrics,
+        target_hwnd: usize,
+        cached_rect: RECT,
+        icon_screen_rect: RectF,
+        already_minimized: bool,
+        duration_ms: u32,
+        now: Instant,
+    ) {
+        self.ensure_monitor(monitor);
+        let hwnd = HWND(target_hwnd as *mut _);
         let s = self.monitor.scale;
         let win_rect = RectF::new(
-            (rect.left - self.monitor.left) as f32 / s,
-            (rect.top - self.monitor.top) as f32 / s,
-            (rect.right - rect.left).max(40) as f32 / s,
-            (rect.bottom - rect.top).max(40) as f32 / s,
+            (cached_rect.left - self.monitor.left) as f32 / s,
+            (cached_rect.top - self.monitor.top) as f32 / s,
+            (cached_rect.right - cached_rect.left).max(60) as f32 / s,
+            (cached_rect.bottom - cached_rect.top).max(60) as f32 / s,
         );
 
-        let snap = capture_window_snapshot(self.surface.d2d(), hwnd, rect);
+        let snap = if already_minimized {
+            self.snapshots
+                .get(&target_hwnd)
+                .and_then(|e| e.bitmap.clone().map(|b| (b, e.width, e.height)))
+                .or_else(|| capture_window_snapshot(self.surface.d2d(), hwnd, cached_rect))
+        } else {
+            capture_window_snapshot(self.surface.d2d(), hwnd, cached_rect)
+        };
         let (bitmap, bmp_w, bmp_h) = match snap {
             Some((b, w, h)) => {
                 self.store_snapshot(target_hwnd, Some(b.clone()), w, h);
@@ -184,9 +241,10 @@ impl GenieAnimator {
             None => (None, 1, 1),
         };
 
-        // Minimize immediately behind our liveGenie warp overlay for silky smooth illusion.
         unsafe {
-            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            if !already_minimized {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
             let _ = ShowWindow(self.hwnd, SW_SHOWNA);
             let _ = SetWindowPos(
                 self.hwnd,
@@ -208,17 +266,19 @@ impl GenieAnimator {
             bmp_w,
             bmp_h,
             started_at: now,
-            duration_s: (duration_ms as f32 / 1000.0).clamp(0.12, 0.7),
+            duration_s: (duration_ms as f32 / 1000.0).clamp(0.14, 0.65),
         });
     }
 
     pub fn start_restore(
         &mut self,
+        monitor: MonitorMetrics,
         target_hwnd: usize,
         icon_screen_rect: RectF,
         duration_ms: u32,
         now: Instant,
     ) {
+        self.ensure_monitor(monitor);
         let hwnd = HWND(target_hwnd as *mut _);
         let mut wp = WINDOWPLACEMENT {
             length: size_of::<WINDOWPLACEMENT>() as u32,
@@ -267,7 +327,52 @@ impl GenieAnimator {
             bmp_w,
             bmp_h,
             started_at: now,
-            duration_s: (duration_ms as f32 / 1000.0).clamp(0.12, 0.7),
+            duration_s: (duration_ms as f32 / 1000.0).clamp(0.14, 0.65),
+        });
+    }
+
+    /// Silky 220ms macOS Finder zoom-bloom when opening a desktop folder or launching a new window.
+    pub fn start_open_zoom(
+        &mut self,
+        monitor: MonitorMetrics,
+        target_hwnd: usize,
+        origin_screen_rect: RectF,
+        target_win_rect: RECT,
+        duration_ms: u32,
+        now: Instant,
+    ) {
+        self.ensure_monitor(monitor);
+        let s = self.monitor.scale;
+        let win_rect = RectF::new(
+            (target_win_rect.left - self.monitor.left) as f32 / s,
+            (target_win_rect.top - self.monitor.top) as f32 / s,
+            (target_win_rect.right - target_win_rect.left).max(120) as f32 / s,
+            (target_win_rect.bottom - target_win_rect.top).max(90) as f32 / s,
+        );
+
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                self.monitor.left,
+                self.monitor.top,
+                self.monitor.width,
+                self.monitor.height,
+                SWP_NOACTIVATE,
+            );
+        }
+        self.visible = true;
+        self.active = Some(ActiveGenie {
+            hwnd: target_hwnd,
+            direction: GenieDirection::OpenZoom,
+            win_rect,
+            icon_rect: origin_screen_rect,
+            bitmap: None,
+            bmp_w: 1,
+            bmp_h: 1,
+            started_at: now,
+            duration_s: (duration_ms as f32 / 1000.0).clamp(0.18, 0.30),
         });
     }
 
@@ -276,15 +381,22 @@ impl GenieAnimator {
             return false;
         };
 
-        let raw_t = (now.duration_since(anim.started_at).as_secs_f32() / anim.duration_s).clamp(0.0, 1.0);
-        let progress = match anim.direction {
-            GenieDirection::Minimize => ease_in_out_cubic(raw_t),
-            GenieDirection::Restore => 1.0 - ease_out_cubic(raw_t),
-        };
+        let raw_t =
+            (now.duration_since(anim.started_at).as_secs_f32() / anim.duration_s).clamp(0.0, 1.0);
 
         self.surface.begin_draw();
         let ctx = self.surface.d2d();
-        draw_genie_warp(ctx, anim, progress, palette);
+        match anim.direction {
+            GenieDirection::Minimize => {
+                draw_genie_warp(ctx, anim, ease_in_out_cubic(raw_t), palette);
+            }
+            GenieDirection::Restore => {
+                draw_genie_warp(ctx, anim, 1.0 - ease_out_cubic(raw_t), palette);
+            }
+            GenieDirection::OpenZoom => {
+                draw_open_zoom_bloom(ctx, anim, ease_out_cubic(raw_t), palette);
+            }
+        }
         let _ = self.surface.end_draw_and_present();
 
         if raw_t >= 1.0 {
@@ -308,7 +420,13 @@ impl GenieAnimator {
         true
     }
 
-    fn store_snapshot(&mut self, hwnd: usize, bitmap: Option<ID2D1Bitmap1>, width: u32, height: u32) {
+    fn store_snapshot(
+        &mut self,
+        hwnd: usize,
+        bitmap: Option<ID2D1Bitmap1>,
+        width: u32,
+        height: u32,
+    ) {
         self.tick = self.tick.wrapping_add(1);
         if self.snapshots.len() >= MAX_SNAPSHOTS
             && let Some(oldest) = self
@@ -341,6 +459,56 @@ impl Drop for GenieAnimator {
     }
 }
 
+fn draw_open_zoom_bloom(
+    ctx: &ID2D1DeviceContext,
+    anim: &ActiveGenie,
+    eased_t: f32,
+    palette: &DockPalette,
+) {
+    let t = eased_t.clamp(0.0, 1.0);
+    let or = anim.icon_rect;
+    let wr = anim.win_rect;
+
+    let x = lerp(or.x, wr.x, t);
+    let y = lerp(or.y, wr.y, t);
+    let w = lerp(or.w, wr.w, t);
+    let h = lerp(or.h, wr.h, t);
+    let r = lerp(14.0, 10.0, t);
+
+    // Smooth fade-in then quick crisp dissolve right as it locks onto the opened window.
+    let fade = if t < 0.25 {
+        t / 0.25
+    } else {
+        (1.0 - (t - 0.25) / 0.75).powf(1.35)
+    }
+    .clamp(0.0, 1.0);
+
+    let rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        },
+        radiusX: r,
+        radiusY: r,
+    };
+
+    let mut fill = palette.preview_bg;
+    fill[3] = (0.42 * fade).clamp(0.0, 0.55);
+    if let Ok(br) = make_brush(ctx, fill) {
+        unsafe {
+            ctx.FillRoundedRectangle(&rr, &br);
+        }
+    }
+
+    if let Ok(rim) = make_brush(ctx, [1.0, 1.0, 1.0, (0.72 * fade).clamp(0.0, 0.85)]) {
+        unsafe {
+            ctx.DrawRoundedRectangle(&rr, &rim, lerp(2.0, 1.1, t), None);
+        }
+    }
+}
+
 fn draw_genie_warp(
     ctx: &ID2D1DeviceContext,
     anim: &ActiveGenie,
@@ -356,7 +524,6 @@ fn draw_genie_warp(
         1.0
     };
 
-    // Funnel curve: bottom narrows fastest into the Dock icon; top follows along an S-curve.
     let top_y = lerp(wr.y, ir.y + ir.h * 0.25, p * p);
     let bottom_y = lerp(wr.bottom(), ir.bottom(), (p * 1.18).min(1.0).powf(0.8));
     let total_h = (bottom_y - top_y).max(2.0);
@@ -366,14 +533,13 @@ fn draw_genie_warp(
         let v1 = (i + 1) as f32 / GENIE_SLICES as f32;
         let v_mid = (v0 + v1) * 0.5;
 
-        // Higher v (closer to bottom) pinches toward icon earlier for authentic macOS Genie shape!
         let local_pinch = (p * (0.65 + 0.95 * v_mid)).clamp(0.0, 1.0);
         let curve = local_pinch * local_pinch * (3.0 - 2.0 * local_pinch);
 
         let dst_left = lerp(wr.x, ir.x, curve);
         let dst_right = lerp(wr.right(), ir.right(), curve);
         let dst_top = top_y + v0 * total_h;
-        let dst_bottom = top_y + v1 * total_h + 0.6; // tiny overlap avoids hairline seams
+        let dst_bottom = top_y + v1 * total_h + 0.6;
 
         let dst = D2D_RECT_F {
             left: dst_left,
@@ -400,7 +566,6 @@ fn draw_genie_warp(
                 );
             }
         } else {
-            // Sleek frosted glass fallback card if PrintWindow returned blank (elevated window).
             let mut col = palette.preview_bg;
             col[3] = (0.72 * opacity).clamp(0.0, 0.9);
             if let Ok(br) = make_brush(ctx, col) {
@@ -437,7 +602,6 @@ fn capture_window_snapshot(
         let bmp = CreateCompatibleBitmap(screen_dc, w, h);
         let old = SelectObject(mem_dc, bmp.into());
 
-        // PW_RENDERFULLCONTENT = 2 captures DirectComposition/Chromium windows cleanly.
         let ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool();
         if !ok {
             SelectObject(mem_dc, old);
@@ -480,22 +644,18 @@ fn capture_window_snapshot(
             return None;
         }
 
-        // Check variance so blank white/black captures gracefully use the glass fallback.
         let first_px = [pixels[0], pixels[1], pixels[2]];
         let step = ((w * h) / 64).max(1) as usize;
-        let has_variance = (0..(w as usize * h as usize))
-            .step_by(step)
-            .any(|i| {
-                let off = i * 4;
-                pixels[off].abs_diff(first_px[0]) > 10
-                    || pixels[off + 1].abs_diff(first_px[1]) > 10
-                    || pixels[off + 2].abs_diff(first_px[2]) > 10
-            });
+        let has_variance = (0..(w as usize * h as usize)).step_by(step).any(|i| {
+            let off = i * 4;
+            pixels[off].abs_diff(first_px[0]) > 10
+                || pixels[off + 1].abs_diff(first_px[1]) > 10
+                || pixels[off + 2].abs_diff(first_px[2]) > 10
+        });
         if !has_variance {
             return None;
         }
 
-        // Downscale if huge to save RAM during animation & snapshot caching.
         let (dw, dh, final_bgra) = if w > MAX_SNAP_WIDTH {
             let scale = MAX_SNAP_WIDTH as f32 / w as f32;
             let nw = MAX_SNAP_WIDTH as u32;

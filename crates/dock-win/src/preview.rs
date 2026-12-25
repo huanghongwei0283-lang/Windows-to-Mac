@@ -169,6 +169,12 @@ impl WindowPreviewPopup {
         self.hide_immediately();
     }
 
+    pub fn ensure_monitor(&mut self, monitor: MonitorMetrics) {
+        if self.monitor != monitor {
+            self.set_monitor(monitor);
+        }
+    }
+
     pub fn is_cursor_inside(&self, cursor_phys: (i32, i32)) -> bool {
         if !self.window_shown || self.alpha_spring.value < 0.1 {
             return false;

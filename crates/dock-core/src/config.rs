@@ -41,6 +41,7 @@ pub struct AppearanceConfig {
     pub theme: ThemeMode,
     pub glass_opacity: f32,
     pub icon_style: IconStyle,
+    pub apple_builtin_icons: bool,
 }
 
 impl Default for AppearanceConfig {
@@ -55,6 +56,7 @@ impl Default for AppearanceConfig {
             theme: ThemeMode::Auto,
             glass_opacity: 0.42,
             icon_style: IconStyle::MacosGloss,
+            apple_builtin_icons: true,
         }
     }
 }
@@ -104,6 +106,9 @@ pub struct BehaviorConfig {
     pub show_tooltip: bool,
     pub show_start_button: bool,
     pub restore_desktop_icons_on_exit: bool,
+    pub expand_work_area: bool,
+    pub maximized_dock_opacity: f32,
+    pub disable_os_window_anim: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -117,6 +122,9 @@ impl Default for BehaviorConfig {
             show_tooltip: true,
             show_start_button: true,
             restore_desktop_icons_on_exit: true,
+            expand_work_area: true,
+            maximized_dock_opacity: 0.16,
+            disable_os_window_anim: true,
         }
     }
 }
@@ -128,6 +136,9 @@ pub struct MenuBarConfig {
     pub height: f32,
     pub hide_on_fullscreen: bool,
     pub show_battery: bool,
+    pub maximized_opacity: f32,
+    pub show_control_center: bool,
+    pub show_usb_eject: bool,
 }
 
 impl Default for MenuBarConfig {
@@ -137,6 +148,27 @@ impl Default for MenuBarConfig {
             height: 28.0,
             hide_on_fullscreen: true,
             show_battery: true,
+            maximized_opacity: 0.06,
+            show_control_center: true,
+            show_usb_eject: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationConfig {
+    pub enabled: bool,
+    pub bounce_on_message: bool,
+    pub menubar_toast_secs: u32,
+}
+
+impl Default for NotificationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bounce_on_message: true,
+            menubar_toast_secs: 6,
         }
     }
 }
@@ -252,6 +284,7 @@ pub struct DockConfig {
     pub animation: AnimationConfig,
     pub behavior: BehaviorConfig,
     pub menubar: MenuBarConfig,
+    pub notifications: NotificationConfig,
     pub preview: PreviewConfig,
     pub window_animation: WindowAnimationConfig,
     pub spotlight: SpotlightConfig,
@@ -323,9 +356,19 @@ impl DockConfig {
         let db = BehaviorConfig::default();
         self.behavior.edge_reveal_px =
             clamp_finite(self.behavior.edge_reveal_px, db.edge_reveal_px, 1.0, 24.0);
+        self.behavior.maximized_dock_opacity = clamp_finite(
+            self.behavior.maximized_dock_opacity,
+            db.maximized_dock_opacity,
+            0.0,
+            1.0,
+        );
 
         let dm = MenuBarConfig::default();
         self.menubar.height = clamp_finite(self.menubar.height, dm.height, 22.0, 44.0);
+        self.menubar.maximized_opacity =
+            clamp_finite(self.menubar.maximized_opacity, dm.maximized_opacity, 0.0, 1.0);
+
+        self.notifications.menubar_toast_secs = self.notifications.menubar_toast_secs.clamp(1, 30);
 
         self.preview.hover_delay_ms = self.preview.hover_delay_ms.clamp(0, 1200);
         self.window_animation.duration_ms = self.window_animation.duration_ms.clamp(120, 700);
@@ -394,7 +437,14 @@ target = 'C:\Windows\explorer.exe'
         assert_eq!(cfg.appearance.icon_style, IconStyle::MacosGloss);
         assert!(cfg.behavior.show_start_button);
         assert!(cfg.behavior.restore_desktop_icons_on_exit);
+        assert!(cfg.behavior.expand_work_area);
+        assert!(cfg.behavior.disable_os_window_anim);
+        assert!(cfg.appearance.apple_builtin_icons);
         assert!(cfg.menubar.enabled);
+        assert!(cfg.menubar.show_control_center);
+        assert!(cfg.menubar.show_usb_eject);
+        assert!(cfg.notifications.enabled);
+        assert!(cfg.notifications.bounce_on_message);
         assert!(cfg.preview.enabled);
         assert!(cfg.window_animation.enabled);
         assert!(cfg.spotlight.enabled);
@@ -413,8 +463,12 @@ max_scale = 0.2
 bounce_height = -10.0
 [behavior]
 edge_reveal_px = 100.0
+maximized_dock_opacity = 2.5
 [menubar]
 height = 120.0
+maximized_opacity = -0.3
+[notifications]
+menubar_toast_secs = 999
 [preview]
 hover_delay_ms = 5000
 [window_animation]
@@ -428,7 +482,10 @@ dwell_ms = 9999
         assert_eq!(cfg.animation.max_scale, 1.0);
         assert_eq!(cfg.animation.bounce_height, 0.0);
         assert_eq!(cfg.behavior.edge_reveal_px, 24.0);
+        assert_eq!(cfg.behavior.maximized_dock_opacity, 1.0);
         assert_eq!(cfg.menubar.height, 44.0);
+        assert_eq!(cfg.menubar.maximized_opacity, 0.0);
+        assert_eq!(cfg.notifications.menubar_toast_secs, 30);
         assert_eq!(cfg.preview.hover_delay_ms, 1200);
         assert_eq!(cfg.window_animation.duration_ms, 120);
         assert_eq!(cfg.hot_corners.dwell_ms, 800);

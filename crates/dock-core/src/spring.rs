@@ -90,6 +90,7 @@ impl Spring {
 pub enum BounceMode {
     Tap,
     Launch,
+    Attention,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -113,6 +114,8 @@ impl BounceState {
     const TAP_DURATION: f32 = 0.36;
     const LAUNCH_CYCLE: f32 = 0.62;
     const LAUNCH_MAX_DURATION: f32 = 2.48;
+    const ATTENTION_CYCLE: f32 = 0.44;
+    const ATTENTION_MAX_DURATION: f32 = 1.05;
 
     pub fn trigger(&mut self, mode: BounceMode, height: f32) {
         self.mode = Some(mode);
@@ -151,6 +154,7 @@ impl BounceState {
         let max_duration = match mode {
             BounceMode::Tap => Self::TAP_DURATION,
             BounceMode::Launch => Self::LAUNCH_MAX_DURATION,
+            BounceMode::Attention => Self::ATTENTION_MAX_DURATION,
         };
 
         if self.elapsed >= max_duration {
@@ -176,9 +180,22 @@ impl BounceState {
             }
             BounceMode::Launch => {
                 let cycle_index = (self.elapsed / Self::LAUNCH_CYCLE).floor();
-                let local_t = ((self.elapsed % Self::LAUNCH_CYCLE) / Self::LAUNCH_CYCLE).clamp(0.0, 1.0);
+                let local_t =
+                    ((self.elapsed % Self::LAUNCH_CYCLE) / Self::LAUNCH_CYCLE).clamp(0.0, 1.0);
                 let decay = 0.72_f32.powf(cycle_index);
                 (PI * local_t).sin().abs() * self.height * decay
+            }
+            BounceMode::Attention => {
+                // Gentle two-hop macOS notification bounce.
+                let hop_idx = (self.elapsed / Self::ATTENTION_CYCLE).floor() as u32;
+                let hop_scale = match hop_idx {
+                    0 => 0.85,
+                    1 => 0.55,
+                    _ => return 0.0,
+                };
+                let local_t =
+                    ((self.elapsed % Self::ATTENTION_CYCLE) / Self::ATTENTION_CYCLE).clamp(0.0, 1.0);
+                (PI * local_t).sin().abs() * self.height * hop_scale
             }
         }
     }
@@ -268,6 +285,24 @@ mod tests {
         b.step(0.1);
         assert!(b.is_active());
         b.cancel_launch();
+        assert!(!b.is_active());
+        assert_eq!(b.offset_y(), 0.0);
+    }
+
+    #[test]
+    fn attention_bounce_non_negative_and_terminates() {
+        let mut b = BounceState::default();
+        b.trigger(BounceMode::Attention, 20.0);
+        let mut peak = 0.0_f32;
+        for _ in 0..120 {
+            let y = b.offset_y();
+            assert!(y >= 0.0);
+            peak = peak.max(y);
+            if !b.step(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(peak > 10.0);
         assert!(!b.is_active());
         assert_eq!(b.offset_y(), 0.0);
     }
