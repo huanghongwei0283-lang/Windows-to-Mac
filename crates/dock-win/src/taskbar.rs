@@ -130,9 +130,18 @@ pub fn reveal_tray_invisibly_for_uia() -> bool {
             if cloaked_style != cur_style {
                 SetWindowLongPtrW(main_tray, GWL_EXSTYLE, cloaked_style);
             }
-            // Keep alpha=0 so the taskbar remains 100% invisible on screen.
-            let _ = SetLayeredWindowAttributes(main_tray, COLORREF(0), 0, LWA_ALPHA);
-            let _ = SetWindowRgn(main_tray, None, false);
+            // Keep alpha=1 (visually invisible, active to Win11 DWM/XAML UIA).
+            let _ = SetLayeredWindowAttributes(main_tray, COLORREF(0), 1, LWA_ALPHA);
+            let _ = SetWindowRgn(main_tray, None, true);
+            let _ = SetWindowPos(
+                main_tray,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
             let _ = ShowWindowAsync(main_tray, SW_SHOWNA);
         }
     }

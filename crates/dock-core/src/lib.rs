@@ -9,8 +9,8 @@ pub mod theme;
 pub use calendar::{CalendarMonth, days_in_month, is_leap_year, weekday_mon0, weekday_zh_full, weekday_zh_short};
 pub use config::{
     AnimationConfig, AppearanceConfig, BehaviorConfig, CornerAction, DockConfig, HotCornersConfig,
-    IconStyle, MenuBarConfig, NotificationConfig, PinnedApp, PreviewConfig, SpotlightConfig,
-    ThemeMode, WidgetConfig, WindowAnimationConfig, merge_pinned_apps,
+    IconStyle, MenuBarConfig, MenuBarPosition, NotificationConfig, PinnedApp, PreviewConfig,
+    SpotlightConfig, ThemeMode, WidgetConfig, WindowAnimationConfig, merge_pinned_apps,
     reconcile_windows_pin_diff,
 };
 pub use layout::{DockItemKind, DockLayoutFrame, ItemLayout, RectF, TooltipLayout};

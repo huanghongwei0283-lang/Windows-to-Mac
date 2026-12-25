@@ -131,10 +131,20 @@ impl Default for BehaviorConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MenuBarPosition {
+    #[default]
+    Right,
+    Top,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MenuBarConfig {
     pub enabled: bool,
+    pub position: MenuBarPosition,
+    pub side_width: f32,
     pub height: f32,
     pub hide_on_fullscreen: bool,
     pub show_battery: bool,
@@ -147,6 +157,8 @@ impl Default for MenuBarConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            position: MenuBarPosition::Right,
+            side_width: 46.0,
             height: 28.0,
             hide_on_fullscreen: true,
             show_battery: true,
@@ -436,6 +448,8 @@ impl DockConfig {
         );
 
         let dm = MenuBarConfig::default();
+        self.menubar.side_width =
+            clamp_finite(self.menubar.side_width, dm.side_width, 36.0, 64.0);
         self.menubar.height = clamp_finite(self.menubar.height, dm.height, 22.0, 44.0);
         self.menubar.maximized_opacity =
             clamp_finite(self.menubar.maximized_opacity, dm.maximized_opacity, 0.0, 1.0);
@@ -654,5 +668,32 @@ dwell_ms = 9999
         assert!(cfg.unpinned_keys.is_empty());
         assert_eq!(cfg.pinned.len(), 1);
         assert_eq!(cfg.pinned[0].name, "CustomTool");
+    }
+
+    #[test]
+    fn menubar_position_defaults_to_right_and_supports_top_override() {
+        let def = DockConfig::default();
+        assert_eq!(def.menubar.position, MenuBarPosition::Right);
+        assert_eq!(def.menubar.side_width, 46.0);
+
+        let legacy_v06 = r#"
+[menubar]
+enabled = true
+height = 28.0
+"#;
+        let upgraded = DockConfig::from_toml_str(legacy_v06).expect("parse v0.6 menubar");
+        assert_eq!(upgraded.menubar.position, MenuBarPosition::Right);
+        assert_eq!(upgraded.menubar.side_width, 46.0);
+
+        let top_cfg = DockConfig::from_toml_str(
+            r#"
+[menubar]
+position = "top"
+side_width = 999.0
+"#,
+        )
+        .expect("parse top menubar");
+        assert_eq!(top_cfg.menubar.position, MenuBarPosition::Top);
+        assert_eq!(top_cfg.menubar.side_width, 64.0);
     }
 }

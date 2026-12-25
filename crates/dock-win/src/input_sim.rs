@@ -3,14 +3,15 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_A,
-    VK_B, VK_D, VK_I, VK_LWIN, VK_SPACE, VK_TAB, VK_X,
+    VK_B, VK_CONTROL, VK_D, VK_I, VK_LWIN, VK_MENU, VK_SPACE, VK_TAB, VK_X,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
-use windows::core::w;
+use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW};
+use windows::core::{HSTRING, PCWSTR, w};
 
 const CF_UNICODETEXT: u32 = 13;
 
@@ -46,6 +47,20 @@ pub fn send_win_combo(vk: VIRTUAL_KEY) {
         key_input(vk, false),
         key_input(vk, true),
         key_input(VK_LWIN, true),
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+pub fn send_ctrl_alt_key(vk: VIRTUAL_KEY) {
+    let inputs = [
+        key_input(VK_CONTROL, false),
+        key_input(VK_MENU, false),
+        key_input(vk, false),
+        key_input(vk, true),
+        key_input(VK_MENU, true),
+        key_input(VK_CONTROL, true),
     ];
     unsafe {
         let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
@@ -99,6 +114,65 @@ pub fn open_safe_remove_hardware() {
 pub fn lock_workstation() {
     unsafe {
         let _ = LockWorkStation();
+    }
+}
+
+pub fn sleep_workstation() {
+    unsafe {
+        let _ = SetSuspendState(0, 0, 0);
+    }
+}
+
+pub fn restart_workstation() {
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            w!("shutdown.exe"),
+            w!("/r /t 0"),
+            None,
+            SW_HIDE,
+        );
+    }
+}
+
+pub fn shutdown_workstation() {
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            w!("shutdown.exe"),
+            w!("/s /t 0"),
+            None,
+            SW_HIDE,
+        );
+    }
+}
+
+pub fn open_explorer() {
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            w!("explorer.exe"),
+            PCWSTR::null(),
+            None,
+            SW_SHOW,
+        );
+    }
+}
+
+pub fn reveal_in_explorer(path: &str) {
+    let arg = HSTRING::from(format!("/select,\"{path}\""));
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            w!("explorer.exe"),
+            PCWSTR(arg.as_ptr()),
+            None,
+            SW_SHOW,
+        );
     }
 }
 

@@ -15,6 +15,7 @@ pub const CMD_OPEN_SPOTLIGHT: usize = 1000;
 pub const CMD_TOGGLE_TASKBAR: usize = 1001;
 pub const CMD_TOGGLE_AUTO_HIDE: usize = 1002;
 pub const CMD_TOGGLE_MENUBAR: usize = 1006;
+pub const CMD_TOGGLE_MENUBAR_POS: usize = 1010;
 pub const CMD_TOGGLE_DESKTOP_ICONS: usize = 1007;
 pub const CMD_TOGGLE_WIDGET: usize = 1008;
 pub const CMD_SYNC_TASKBAR_PINS: usize = 1009;
@@ -58,7 +59,7 @@ impl TrayIcon {
             nid.hIcon = icon;
         }
 
-        let tip: Vec<u16> = "SilkDock v0.6 — macOS 风格桌面套件".encode_utf16().collect();
+        let tip: Vec<u16> = "SilkDock v0.7 — macOS 风格桌面套件".encode_utf16().collect();
         let copy_len = tip.len().min(nid.szTip.len().saturating_sub(1));
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
 
@@ -88,7 +89,13 @@ impl TrayIcon {
                 menu,
                 check(state.menubar_enabled),
                 CMD_TOGGLE_MENUBAR,
-                w!("显示顶部 Mac 菜单栏"),
+                w!("显示 Mac 状态栏"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_TOGGLE_MENUBAR_POS,
+                w!("切换状态栏位置（右侧 / 顶部）"),
             );
             let _ = AppendMenuW(
                 menu,

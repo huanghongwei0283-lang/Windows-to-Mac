@@ -160,7 +160,7 @@ pub fn eject_drive(letter: char) -> Result<String, String> {
 fn known_tray_app_label(exe_lower: &str) -> Option<&'static str> {
     match exe_lower {
         "wechat.exe" | "weixin.exe" => Some("微信"),
-        "qq.exe" => Some("QQ"),
+        "qq.exe" | "qqsclauncher.exe" => Some("QQ"),
         "tim.exe" => Some("TIM"),
         "dingtalk.exe" => Some("钉钉"),
         "feishu.exe" | "lark.exe" => Some("飞书"),
@@ -197,21 +197,27 @@ pub fn list_background_tray_apps(visible_keys: &HashSet<String>) -> Vec<Backgrou
         return Vec::new();
     }
 
-    let mut found: HashMap<String, BackgroundApp> = HashMap::new();
+    let mut found: HashMap<&'static str, BackgroundApp> = HashMap::new();
     loop {
         let exe_name = from_wide_slice(&entry.szExeFile);
         let exe_lower = exe_name.to_ascii_lowercase();
         if let Some(display_name) = known_tray_app_label(&exe_lower) {
-            let needs_insert = match found.get(&exe_lower) {
+            let prefer_primary_exe = matches!(exe_lower.as_str(), "weixin.exe" | "qq.exe");
+            let needs_insert = match found.get(display_name) {
                 None => true,
-                Some(existing) => existing.exe_path.is_empty(),
+                Some(existing) => {
+                    existing.exe_path.is_empty()
+                        || (prefer_primary_exe && existing.exe_name != exe_lower)
+                }
             };
             if needs_insert {
                 let exe_path =
                     query_process_exe_path(entry.th32ProcessID).unwrap_or_default();
-                let has_window = visible_keys.contains(&exe_lower);
+                let has_window = visible_keys
+                    .iter()
+                    .any(|vk| crate::windows_tracker::exe_matches_alias(vk, &exe_lower));
                 found.insert(
-                    exe_lower.clone(),
+                    display_name,
                     BackgroundApp {
                         exe_name: exe_lower,
                         display_name: display_name.to_string(),

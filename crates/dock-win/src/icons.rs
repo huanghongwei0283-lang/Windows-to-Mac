@@ -25,7 +25,7 @@ use windows::core::{HSTRING, PCWSTR};
 
 const SHIL_EXTRALARGE: i32 = 2;
 const SHIL_JUMBO: i32 = 4;
-const MAX_CACHED_ICONS: usize = 64;
+const MAX_CACHED_ICONS: usize = 192;
 
 struct IconPixels {
     width: u32,

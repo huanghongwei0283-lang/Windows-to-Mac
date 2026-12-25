@@ -1,8 +1,20 @@
-# SilkDock v0.6 (`Windows-to-Mac`)
+# SilkDock v0.7 (`Windows-to-Mac`)
 
 基于 **Rust + Win32 + `Windows.UI.Composition` + Direct2D 1.1** 的轻量级 Windows 11 macOS 风格桌面套件。
 
-全部显示器与浮窗（多屏底栏 Dock、多屏顶部菜单栏、Apple 风格桌面图标层、控制中心、实时缩略图预览、零拷贝 GPU DWM 窗口过渡动画层、Spotlight 搜索、桌面时钟日历组件）共享**同一个 `GraphicsCore` GPU 实例与图标缓存**，无 WebView / 无浏览器内核 / 无 GC，静止时阻塞于消息队列保持极低内存占用与近乎 **0% CPU**。
+全部显示器与浮窗（多屏底栏 Dock、多屏右侧悬浮状态栏、Apple 启动台 Launchpad、Apple 风格桌面图标层、控制中心、实时缩略图预览、零拷贝 GPU DWM 窗口过渡动画层、Spotlight 搜索、桌面时钟日历组件）共享**同一个 `GraphicsCore` GPU 实例与图标缓存**，无 WebView / 无浏览器内核 / 无 GC，静止时阻塞于消息队列保持极低内存占用与近乎 **0% CPU**。
+
+## v0.7.0 重点修复与升级
+
+1. **彻底修复微信 / QQ 从状态栏控制中心与底部 Dock 均无法唤起的问题**：
+   - 深入枚举 Windows 11 XAML Island 子窗口 **`Windows.UI.Composition.DesktopWindowContentBridge`**（同时覆盖主任务栏 `Shell_TrayWnd` 与溢出面板 `TopLevelWindowForOverflowXamlIsland`），结合 `ShowWindowAsync` + `alpha=1` 静默激活 XAML 树、放宽非 `Button` 控件类型匹配并支持 `CurrentHelpText` 与 `IUIAutomationLegacyIAccessiblePattern::DoDefaultAction` 兜底，同时严格过滤 `Appid:` / `TaskListButton` 应用按钮。
+   - 增加 `wechat.exe ↔ weixin.exe`、`qq.exe ↔ qqsclauncher.exe` 别名匹配；最小化但仍可见的 IM 窗口直接走异步 `WM_SYSCOMMAND(SC_RESTORE)` 恢复；全部 UIA 路径未命中的极端情况自动降级为经典 IM 主窗体恢复与全局热键兜底（微信 `Ctrl+Alt+W` / QQ `Ctrl+Alt+Z`），杜绝重复启动第二个登录窗口。
+2. **全新 Apple 风格磨砂启动台（Launchpad）替代生硬的 Windows 原生开始菜单**：
+   - 左键点击 Dock「开始」图标弹出居中圆角毛玻璃启动台（`6×4` 应用网格、弹簧弹性翻页与页面指示圆点、实时搜索过滤、悬停缩放、右键固定到 Dock / 打开文件所在位置）。
+   - 底部集成「设置」「访达」「锁定」「电源（睡眠 / 重启 / 关机）」与「原生开始」兜底入口；右键 Dock「开始」图标也可快速切换 Launchpad、原生开始菜单或 `Win+X` 快捷菜单。
+3. **状态栏默认移至屏幕右侧（悬浮竖向毛玻璃胶囊栏）**：
+   - 新增 `[menubar] position = "right"`（默认）与 `side_width = 46.0`，保留 `"top"` 选项并支持在圆球菜单或托盘菜单一键切换右侧 / 顶部。
+   - 竖向胶囊依次集成圆球系统菜单、控制中心、Spotlight、桌面图标开关、动态 U 盘弹出、未读消息角标、电量与竖排 Apple 时钟；窗口最大化时自动淡化穿透不挡滚动条，贴右边缘即刻唤醒；控制中心、桌面图标区与时钟日历小组件均自动避让右侧状态栏。
 
 ## v0.6.0 重点修复与升级
 

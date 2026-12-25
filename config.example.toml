@@ -1,7 +1,7 @@
-# SilkDock v0.5 示例配置 (config.example.toml)
+# SilkDock v0.7 示例配置 (config.example.toml)
 # 首次运行会自动生成到 %APPDATA%\SilkDock\config.toml
-# 修改后右键点击系统托盘图标或左上角圆球菜单 →「重新加载配置文件」即时生效。
-# 旧版 v0.1 / v0.2 / v0.3 / v0.4 配置完全兼容，新增字段会自动采用默认值。
+# 修改后右键点击系统托盘图标或状态栏圆球菜单 →「重新加载配置文件」即时生效。
+# 旧版 v0.1 - v0.6 配置完全兼容，新增字段会自动采用默认值。
 #
 # 快捷键:
 #   Alt + Space              打开 / 关闭 Spotlight 毛玻璃搜索浮窗
@@ -57,6 +57,9 @@ disable_os_window_anim = false
 
 [menubar]
 enabled = true
+# 状态栏位置: "right"（默认右侧悬浮玻璃胶囊栏）| "top"（经典顶部菜单栏）
+position = "right"
+side_width = 46.0
 height = 28.0
 hide_on_fullscreen = true
 show_battery = true

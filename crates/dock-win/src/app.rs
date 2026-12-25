@@ -4,9 +4,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use dock_core::{
-    AppKey, BounceMode, CornerAction, DockConfig, DockItemKind, DockModel, DockPalette, PinnedApp,
-    RectF, ResolvedTheme, RunningWindowGroup, SpotlightAction, SystemCommand, merge_pinned_apps,
-    parse_unread_count_from_title, reconcile_windows_pin_diff,
+    AppKey, BounceMode, CornerAction, DockConfig, DockItemKind, DockModel, DockPalette,
+    MenuBarConfig, MenuBarPosition, PinnedApp, RectF, ResolvedTheme, RunningWindowGroup,
+    SpotlightAction, SystemCommand, merge_pinned_apps, parse_unread_count_from_title,
+    reconcile_windows_pin_diff,
 };
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -18,8 +19,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowTextLengthW,
-    GetWindowTextW, HWND_TOPMOST, IsIconic, KillTimer, LoadCursorW, MF_SEPARATOR, MF_STRING, MSG,
-    PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    GetWindowTextW, HWND_TOPMOST, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, MF_SEPARATOR,
+    MF_STRING, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterShellHookWindow, RegisterWindowMessageW, SW_SHOW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     SetForegroundWindow, SetTimer, SetWindowPos, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
     TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
@@ -39,6 +40,7 @@ use crate::graphics::GraphicsCore;
 use crate::hot_corners::HotCornersTracker;
 use crate::icons::IconCache;
 use crate::input_sim;
+use crate::launchpad::{LaunchpadAction, LaunchpadOverlay};
 use crate::mac_desktop::{DesktopAction, MacDesktopIcons};
 use crate::menubar::{MenuBarAction, TopMenuBar};
 use crate::preview::{PreviewAction, WindowPreviewPopup};
@@ -49,8 +51,8 @@ use crate::taskbar::{
 };
 use crate::tray::{
     CMD_EXIT, CMD_OPEN_CONFIG_DIR, CMD_OPEN_SPOTLIGHT, CMD_RELOAD_CONFIG, CMD_SYNC_TASKBAR_PINS,
-    CMD_TOGGLE_AUTO_HIDE, CMD_TOGGLE_DESKTOP_ICONS, CMD_TOGGLE_MENUBAR, CMD_TOGGLE_TASKBAR,
-    CMD_TOGGLE_WIDGET, TrayIcon, TrayMenuState, WM_TRAY_CALLBACK,
+    CMD_TOGGLE_AUTO_HIDE, CMD_TOGGLE_DESKTOP_ICONS, CMD_TOGGLE_MENUBAR, CMD_TOGGLE_MENUBAR_POS,
+    CMD_TOGGLE_TASKBAR, CMD_TOGGLE_WIDGET, TrayIcon, TrayMenuState, WM_TRAY_CALLBACK,
 };
 use crate::widgets::DesktopWidget;
 use crate::win_util::{
@@ -62,10 +64,10 @@ use crate::win_util::{
 use crate::window_anim::GenieAnimator;
 use crate::windows_tracker::{
     WM_APP_WINDOWS_CHANGED, WindowEventHooks, activate_or_toggle_group,
-    activate_running_app_by_exe, clear_windows_dirty, enumerate_running_groups,
-    force_activate_window, get_window_title_and_rect, is_multi_instance_risk_im,
-    is_process_running_by_exe, is_qt_or_electron_tray_app, launch_app, query_hwnd_exe_and_title,
-    spawn_open_system_tray_overflow,
+    activate_running_app_by_exe, clear_windows_dirty, enumerate_running_groups, exe_matches_alias,
+    force_activate_window, get_window_title_and_rect, has_valid_normal_placement,
+    is_multi_instance_risk_im, is_process_running_by_exe, is_qt_or_electron_tray_app, launch_app,
+    query_hwnd_exe_and_title, restore_minimized_window_safe, spawn_open_system_tray_overflow,
 };
 
 const WM_CONTEXTMENU_MSG: u32 = 0x007B;
@@ -81,6 +83,10 @@ const DOCK_CTX_NEW: usize = 3002;
 const DOCK_CTX_CLOSE_ALL: usize = 3003;
 const DOCK_CTX_PIN: usize = 3004;
 const DOCK_CTX_UNPIN: usize = 3005;
+
+const START_CTX_LAUNCHPAD: usize = 3101;
+const START_CTX_NATIVE_START: usize = 3102;
+const START_CTX_WIN_X: usize = 3103;
 
 thread_local! {
     static PENDING_EVENTS: RefCell<PendingEvents> = RefCell::new(PendingEvents::default());
@@ -231,10 +237,20 @@ pub fn load_or_create_config() -> (DockConfig, PathBuf) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(toml_text) = cfg.to_toml_string() {
-        let header = "# SilkDock v0.6 配置文件 — 修改后可通过托盘菜单「重新加载配置文件」即时生效\n# 快捷键: Ctrl+Alt+Shift+T 切换原生任务栏 | Alt+Space 打开 Spotlight 搜索\n\n";
+        let header = "# SilkDock v0.7 配置文件 — 修改后可通过托盘菜单「重新加载配置文件」即时生效\n# 快捷键: Ctrl+Alt+Shift+T 切换原生任务栏 | Alt+Space 打开 Spotlight 搜索\n\n";
         let _ = std::fs::write(&path, format!("{header}{toml_text}"));
     }
     (cfg, path)
+}
+
+fn menubar_safe_insets(menubar: &MenuBarConfig) -> (f32 /* top */, f32 /* right */) {
+    if !menubar.enabled {
+        return (0.0, 0.0);
+    }
+    match menubar.position {
+        MenuBarPosition::Right => (8.0, menubar.side_width + 14.0),
+        MenuBarPosition::Top => (menubar.height, 0.0),
+    }
 }
 
 fn build_effective_config_with_win(base: &DockConfig, win_pinned: &[PinnedApp]) -> DockConfig {
@@ -362,13 +378,16 @@ pub fn run() -> Result<()> {
     let mut preview = WindowPreviewPopup::new(&gfx, hinstance.into(), primary_mon)?;
     let mut genie = GenieAnimator::new(&gfx, hinstance.into(), primary_mon)?;
     let mut spotlight = SpotlightModal::new(&gfx, hinstance.into(), primary_mon)?;
+    let mut launchpad = LaunchpadOverlay::new(&gfx, hinstance.into(), primary_mon)?;
     let mut control_center = ControlCenterPopup::new(&gfx, hinstance.into(), primary_mon)?;
+    let (mb_top, mb_right) = menubar_safe_insets(&config.menubar);
     let mut mac_desktop = MacDesktopIcons::new(
         &gfx,
         hinstance.into(),
         primary_mon,
         config.widgets.apple_desktop_icons && !config.widgets.hide_desktop_icons,
-        config.menubar.height,
+        mb_top,
+        mb_right,
         dock_safe_height(&config),
     )?;
     let mut widget = DesktopWidget::new(
@@ -376,7 +395,8 @@ pub fn run() -> Result<()> {
         hinstance.into(),
         primary_mon,
         &config.widgets,
-        config.menubar.height,
+        mb_top,
+        mb_right,
     )?;
     mac_desktop.set_widget_exclusion_rect(widget.screen_rect_phys());
     let mut hot_corners = HotCornersTracker::new();
@@ -526,6 +546,7 @@ pub fn run() -> Result<()> {
         if ev.toggle_spotlight_hotkey && config.spotlight.enabled {
             preview.hide_immediately();
             control_center.close();
+            launchpad.close();
             spotlight.set_monitor(surfaces[cursor_mon_idx].monitor);
             let rw = collect_window_titles(&groups);
             spotlight.toggle(&config, &rw, now);
@@ -549,6 +570,8 @@ pub fn run() -> Result<()> {
             if let Some(cmd) = tray.show_context_menu(&state) {
                 match cmd {
                     CMD_OPEN_SPOTLIGHT => {
+                        launchpad.close();
+                        control_center.close();
                         spotlight.set_monitor(surfaces[cursor_mon_idx].monitor);
                         let rw = collect_window_titles(&groups);
                         spotlight.open(&config, &rw, now);
@@ -569,6 +592,28 @@ pub fn run() -> Result<()> {
                         config.menubar.enabled = !config.menubar.enabled;
                         effective_config = build_effective_config(&config);
                         apply_config_to_surfaces(&mut surfaces, &effective_config);
+                        let (mb_top, mb_right) = menubar_safe_insets(&config.menubar);
+                        let pm = surfaces[0].monitor;
+                        mac_desktop.update_layout(pm, mb_top, mb_right, dock_safe_height(&config));
+                        widget.update_layout(pm, &config.widgets, mb_top, mb_right);
+                        mac_desktop.set_widget_exclusion_rect(widget.screen_rect_phys());
+                        save_config_quiet(&config, &config_path);
+                    }
+                    CMD_TOGGLE_MENUBAR_POS => {
+                        config.menubar.position = match config.menubar.position {
+                            MenuBarPosition::Right => MenuBarPosition::Top,
+                            MenuBarPosition::Top => MenuBarPosition::Right,
+                        };
+                        effective_config = build_effective_config(&config);
+                        apply_config_to_surfaces(&mut surfaces, &effective_config);
+                        for surf in &mut surfaces {
+                            surf.update_geometry();
+                        }
+                        let (mb_top, mb_right) = menubar_safe_insets(&config.menubar);
+                        let pm = surfaces[0].monitor;
+                        mac_desktop.update_layout(pm, mb_top, mb_right, dock_safe_height(&config));
+                        widget.update_layout(pm, &config.widgets, mb_top, mb_right);
+                        mac_desktop.set_widget_exclusion_rect(widget.screen_rect_phys());
                         save_config_quiet(&config, &config_path);
                     }
                     CMD_TOGGLE_DESKTOP_ICONS => {
@@ -586,6 +631,7 @@ pub fn run() -> Result<()> {
                     }
                     CMD_SYNC_TASKBAR_PINS => {
                         icons.clear();
+                        launchpad.invalidate_app_cache();
                         manual_sync_pins = true;
                     }
                     CMD_RELOAD_CONFIG => {
@@ -599,6 +645,7 @@ pub fn run() -> Result<()> {
                             &mut preview,
                             &mut genie,
                             &mut spotlight,
+                            &mut launchpad,
                             &mut control_center,
                             &mut mac_desktop,
                             &mut widget,
@@ -644,6 +691,7 @@ pub fn run() -> Result<()> {
                 last_win_pinned_keys = next_win_keys;
                 effective_config = build_effective_config_with_win(&config, &next_win_pinned);
                 apply_config_to_surfaces(&mut surfaces, &effective_config);
+                launchpad.invalidate_app_cache();
                 sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
                 needs_render = true;
             }
@@ -667,12 +715,14 @@ pub fn run() -> Result<()> {
                 surfaces = rebuilt;
                 sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
                 let pm = surfaces[0].monitor;
+                let (mb_top, mb_right) = menubar_safe_insets(&config.menubar);
                 preview.set_monitor(pm);
                 genie.resize(pm);
                 spotlight.set_monitor(pm);
+                launchpad.set_monitor(pm);
                 control_center.set_monitor(pm);
-                mac_desktop.update_layout(pm, config.menubar.height, dock_safe_height(&config));
-                widget.update_layout(pm, &config.widgets, config.menubar.height);
+                mac_desktop.update_layout(pm, mb_top, mb_right, dock_safe_height(&config));
+                widget.update_layout(pm, &config.widgets, mb_top, mb_right);
                 mac_desktop.set_widget_exclusion_rect(widget.screen_rect_phys());
                 icons.clear();
             }
@@ -797,16 +847,19 @@ pub fn run() -> Result<()> {
                     surf.model.clear_unread_badge(&clicked_key);
 
                     if surf.model.items[pos].kind == DockItemKind::StartButton {
-                        input_sim::send_win_key();
-                        enforce_native_taskbar_hidden();
+                        spotlight.close();
+                        control_center.close();
+                        launchpad.set_monitor(surf.monitor);
+                        launchpad.toggle(&effective_config, now);
                         surf.model.trigger_bounce(pos, BounceMode::Tap);
                     } else if surf.model.items[pos].is_running() {
                         let hwnds = surf.model.items[pos].window_handles.clone();
                         let focused = surf.model.items[pos].focused;
                         let first_hwnd = hwnds[0];
+                        let first_h = HWND(first_hwnd as *mut _);
                         let icon_screen_rect =
                             local_to_monitor_rect(item_icon_rect, surf.strip_origin, surf.monitor);
-                        let is_iconic = unsafe { IsIconic(HWND(first_hwnd as *mut _)) }.as_bool();
+                        let is_iconic = unsafe { IsIconic(first_h) }.as_bool();
                         if config.window_animation.enabled
                             && hwnds.len() == 1
                             && focused
@@ -829,16 +882,23 @@ pub fn run() -> Result<()> {
                                 config.window_animation.duration_ms,
                             );
                         } else if is_iconic && is_qt_or_electron_tray_app(&clicked_key.0) {
-                            let target = surf.model.items[pos].target.clone();
-                            let args = surf.model.items[pos].args.clone();
-                            activate_or_safely_launch(
-                                &groups,
-                                &clicked_key.0,
-                                &target,
-                                args.as_deref(),
-                                own_pid,
-                                false,
-                            );
+                            if unsafe { IsWindowVisible(first_h) }.as_bool()
+                                && has_valid_normal_placement(first_h)
+                            {
+                                restore_minimized_window_safe(first_h);
+                            } else {
+                                let target = surf.model.items[pos].target.clone();
+                                let args = surf.model.items[pos].args.clone();
+                                activate_or_safely_launch(
+                                    &groups,
+                                    &clicked_key.0,
+                                    &target,
+                                    args.as_deref(),
+                                    own_pid,
+                                    host_hwnd.0 as isize,
+                                    false,
+                                );
+                            }
                         } else {
                             activate_or_toggle_group(&hwnds, focused);
                         }
@@ -853,6 +913,7 @@ pub fn run() -> Result<()> {
                             &target,
                             args.as_deref(),
                             own_pid,
+                            host_hwnd.0 as isize,
                             false,
                         ) {
                             surf.model.trigger_bounce(pos, BounceMode::Launch);
@@ -865,7 +926,7 @@ pub fn run() -> Result<()> {
             }
         }
 
-        // Handle Dock right clicks (with Pin / Unpin / clean native close).
+        // Handle Dock right clicks (with Start menu options, Pin / Unpin / clean native close).
         if let Some((target_hwnd_raw, sx, sy)) = ev.right_click
             && let Some(surf_idx) = surfaces
                 .iter()
@@ -901,8 +962,27 @@ pub fn run() -> Result<()> {
                 {
                     preview.hide_immediately();
                     if kind == DockItemKind::StartButton {
-                        input_sim::open_power_user_menu();
-                        enforce_native_taskbar_hidden();
+                        if let Some(cmd) = show_start_button_context_menu(surf_hwnd, sx, sy) {
+                            match cmd {
+                                START_CTX_LAUNCHPAD => {
+                                    spotlight.close();
+                                    control_center.close();
+                                    launchpad.set_monitor(surf_mon);
+                                    launchpad.open(&effective_config, now);
+                                }
+                                START_CTX_NATIVE_START => {
+                                    launchpad.hide_immediately();
+                                    input_sim::send_win_key();
+                                    enforce_native_taskbar_hidden();
+                                }
+                                START_CTX_WIN_X => {
+                                    launchpad.hide_immediately();
+                                    input_sim::open_power_user_menu();
+                                    enforce_native_taskbar_hidden();
+                                }
+                                _ => {}
+                            }
+                        }
                     } else if let Some(ctx_cmd) =
                         show_dock_item_context_menu(surf_hwnd, sx, sy, &hwnds, &target, pinned)
                     {
@@ -933,6 +1013,7 @@ pub fn run() -> Result<()> {
                                 );
                                 effective_config = build_effective_config(&config);
                                 apply_config_to_surfaces(&mut surfaces, &effective_config);
+                                launchpad.invalidate_app_cache();
                                 sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
                                 save_config_quiet(&config, &config_path);
                             }
@@ -940,6 +1021,7 @@ pub fn run() -> Result<()> {
                                 unpin_key_from_config(&mut config, &key_str);
                                 effective_config = build_effective_config(&config);
                                 apply_config_to_surfaces(&mut surfaces, &effective_config);
+                                launchpad.invalidate_app_cache();
                                 sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
                                 save_config_quiet(&config, &config_path);
                             }
@@ -955,6 +1037,7 @@ pub fn run() -> Result<()> {
         let cursor_mon = surfaces[cursor_mon_idx].monitor;
         let cursor_mon_fs = surfaces[cursor_mon_idx].was_fullscreen;
         if !spotlight.is_open()
+            && !launchpad.is_open()
             && !control_center.is_open()
             && let Some(action) = hot_corners.update(
                 cursor_phys,
@@ -978,8 +1061,10 @@ pub fn run() -> Result<()> {
                 }
                 CornerAction::LockScreen => input_sim::lock_workstation(),
                 CornerAction::StartMenu => {
-                    input_sim::send_win_key();
-                    enforce_native_taskbar_hidden();
+                    spotlight.close();
+                    control_center.close();
+                    launchpad.set_monitor(cursor_mon);
+                    launchpad.toggle(&effective_config, now);
                 }
                 CornerAction::None => {}
             }
@@ -1096,20 +1181,28 @@ pub fn run() -> Result<()> {
                 match act {
                     MenuBarAction::OpenSpotlight => {
                         control_center.close();
+                        launchpad.close();
                         spotlight.set_monitor(mon);
                         let rw = collect_window_titles(&groups);
                         spotlight.open(&config, &rw, now);
                     }
                     MenuBarAction::ToggleControlCenter => {
                         spotlight.close();
+                        launchpad.close();
                         usb_drives = devices::list_removable_drives();
                         let vis_keys: HashSet<String> =
                             groups.iter().map(|g| g.key.0.clone()).collect();
                         bg_apps = devices::list_background_tray_apps(&vis_keys);
-                        control_center.toggle(mon, config.menubar.height, now);
+                        control_center.toggle(mon, &config.menubar, now);
                     }
                     MenuBarAction::FocusNotification(key_str) => {
-                        focus_alert(&mut alerts, &mut surfaces, &AppKey(key_str), own_pid);
+                        focus_alert(
+                            &mut alerts,
+                            &mut surfaces,
+                            &AppKey(key_str),
+                            own_pid,
+                            host_hwnd.0 as isize,
+                        );
                     }
                     MenuBarAction::ToggleNativeTaskbar => {
                         set_native_taskbar_hidden(
@@ -1130,6 +1223,23 @@ pub fn run() -> Result<()> {
                         apply_config_to_surfaces(&mut surfaces, &effective_config);
                         save_config_quiet(&config, &config_path);
                     }
+                    MenuBarAction::TogglePosition => {
+                        config.menubar.position = match config.menubar.position {
+                            MenuBarPosition::Right => MenuBarPosition::Top,
+                            MenuBarPosition::Top => MenuBarPosition::Right,
+                        };
+                        effective_config = build_effective_config(&config);
+                        apply_config_to_surfaces(&mut surfaces, &effective_config);
+                        for surf in &mut surfaces {
+                            surf.update_geometry();
+                        }
+                        let (mb_top, mb_right) = menubar_safe_insets(&config.menubar);
+                        let pm = surfaces[0].monitor;
+                        mac_desktop.update_layout(pm, mb_top, mb_right, dock_safe_height(&config));
+                        widget.update_layout(pm, &config.widgets, mb_top, mb_right);
+                        mac_desktop.set_widget_exclusion_rect(widget.screen_rect_phys());
+                        save_config_quiet(&config, &config_path);
+                    }
                     MenuBarAction::ReloadConfig => {
                         if let Some((new_base, new_eff)) = reload_config(
                             host_hwnd,
@@ -1141,6 +1251,7 @@ pub fn run() -> Result<()> {
                             &mut preview,
                             &mut genie,
                             &mut spotlight,
+                            &mut launchpad,
                             &mut control_center,
                             &mut mac_desktop,
                             &mut widget,
@@ -1211,11 +1322,19 @@ pub fn run() -> Result<()> {
                 }
                 ControlCenterAction::ActivateBackgroundApp { exe_path, exe_name } => {
                     control_center.hide_immediately();
-                    activate_or_safely_launch(&groups, &exe_name, &exe_path, None, own_pid, true);
+                    activate_or_safely_launch(
+                        &groups,
+                        &exe_name,
+                        &exe_path,
+                        None,
+                        own_pid,
+                        host_hwnd.0 as isize,
+                        true,
+                    );
                 }
                 ControlCenterAction::FocusNotification(key) => {
                     control_center.hide_immediately();
-                    focus_alert(&mut alerts, &mut surfaces, &key, own_pid);
+                    focus_alert(&mut alerts, &mut surfaces, &key, own_pid, host_hwnd.0 as isize);
                 }
             }
             needs_render = true;
@@ -1256,6 +1375,7 @@ pub fn run() -> Result<()> {
                             &path,
                             args.as_deref(),
                             own_pid,
+                            host_hwnd.0 as isize,
                             false,
                         );
                     } else {
@@ -1266,6 +1386,7 @@ pub fn run() -> Result<()> {
                     pin_app_to_config(&mut config, pinned);
                     effective_config = build_effective_config(&config);
                     apply_config_to_surfaces(&mut surfaces, &effective_config);
+                    launchpad.invalidate_app_cache();
                     sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
                     save_config_quiet(&config, &config_path);
                 }
@@ -1297,6 +1418,61 @@ pub fn run() -> Result<()> {
             mac_desktop.set_widget_exclusion_rect(next_widget_rect);
         }
 
+        // Apple Launchpad tick (replaces stiff default Windows Start Menu).
+        let (lp_anim, lp_action) =
+            launchpad.tick(dt, now, &effective_config, &palette, &mut icons);
+        if let Some(l_act) = lp_action {
+            match l_act {
+                LaunchpadAction::LaunchApp {
+                    target,
+                    args,
+                    exe_key,
+                    icon_screen_rect,
+                    bitmap,
+                    is_full_bleed,
+                } => {
+                    if config.window_animation.enabled {
+                        genie.start_icon_launch_burst(
+                            surfaces[cursor_mon_idx].monitor,
+                            icon_screen_rect,
+                            false,
+                            bitmap,
+                            is_full_bleed,
+                        );
+                    }
+                    activate_or_safely_launch(
+                        &groups,
+                        &exe_key,
+                        &target,
+                        args.as_deref(),
+                        own_pid,
+                        host_hwnd.0 as isize,
+                        false,
+                    );
+                }
+                LaunchpadAction::PinToDock(pinned) => {
+                    pin_app_to_config(&mut config, pinned);
+                    effective_config = build_effective_config(&config);
+                    apply_config_to_surfaces(&mut surfaces, &effective_config);
+                    launchpad.invalidate_app_cache();
+                    sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
+                    save_config_quiet(&config, &config_path);
+                }
+                LaunchpadAction::RevealInExplorer(path) => input_sim::reveal_in_explorer(&path),
+                LaunchpadAction::OpenSettings => input_sim::open_windows_settings(),
+                LaunchpadAction::OpenExplorer => input_sim::open_explorer(),
+                LaunchpadAction::OpenNativeStart => {
+                    input_sim::send_win_key();
+                    enforce_native_taskbar_hidden();
+                }
+                LaunchpadAction::LockScreen => input_sim::lock_workstation(),
+                LaunchpadAction::Sleep => input_sim::sleep_workstation(),
+                LaunchpadAction::Restart => input_sim::restart_workstation(),
+                LaunchpadAction::Shutdown => input_sim::shutdown_workstation(),
+            }
+            needs_render = true;
+        }
+
         // Spotlight tick.
         let rw_for_spotlight = if spotlight.is_open() {
             collect_window_titles(&groups)
@@ -1315,6 +1491,7 @@ pub fn run() -> Result<()> {
                         &target,
                         args.as_deref(),
                         own_pid,
+                        host_hwnd.0 as isize,
                         false,
                     );
                 }
@@ -1378,6 +1555,7 @@ pub fn run() -> Result<()> {
                             &mut preview,
                             &mut genie,
                             &mut spotlight,
+                            &mut launchpad,
                             &mut control_center,
                             &mut mac_desktop,
                             &mut widget,
@@ -1407,6 +1585,7 @@ pub fn run() -> Result<()> {
             now,
             config.preview.enabled
                 && !spotlight.is_open()
+                && !launchpad.is_open()
                 && !control_center.is_open()
                 && !genie.is_animating(),
             config.preview.hover_delay_ms,
@@ -1474,6 +1653,7 @@ pub fn run() -> Result<()> {
                     surfaces = rebuilt;
                     sync_all_surfaces(&mut surfaces, &groups, focused_hwnd, &alerts);
                     let pm = surfaces[0].monitor;
+                    let (mb_top, mb_right) = menubar_safe_insets(&config.menubar);
                     if let Ok(pv) = WindowPreviewPopup::new(&gfx, hinstance.into(), pm) {
                         preview = pv;
                     }
@@ -1483,6 +1663,9 @@ pub fn run() -> Result<()> {
                     if let Ok(sp) = SpotlightModal::new(&gfx, hinstance.into(), pm) {
                         spotlight = sp;
                     }
+                    if let Ok(lp) = LaunchpadOverlay::new(&gfx, hinstance.into(), pm) {
+                        launchpad = lp;
+                    }
                     if let Ok(cc) = ControlCenterPopup::new(&gfx, hinstance.into(), pm) {
                         control_center = cc;
                     }
@@ -1491,7 +1674,8 @@ pub fn run() -> Result<()> {
                         hinstance.into(),
                         pm,
                         config.widgets.apple_desktop_icons && !config.widgets.hide_desktop_icons,
-                        config.menubar.height,
+                        mb_top,
+                        mb_right,
                         dock_safe_height(&config),
                     ) {
                         mac_desktop = md;
@@ -1501,7 +1685,8 @@ pub fn run() -> Result<()> {
                         hinstance.into(),
                         pm,
                         &config.widgets,
-                        config.menubar.height,
+                        mb_top,
+                        mb_right,
                     ) {
                         widget = wg;
                     }
@@ -1517,6 +1702,7 @@ pub fn run() -> Result<()> {
             || preview_anim
             || genie_anim
             || spot_anim
+            || lp_anim
             || cc_anim
             || desk_anim
             || any_interactive;
@@ -1548,14 +1734,23 @@ fn activate_or_safely_launch(
     exe_path: &str,
     args: Option<&str>,
     own_pid: u32,
+    host_hwnd_raw: isize,
     from_tray_panel: bool,
 ) -> bool {
-    if let Some(g) = groups.iter().find(|g| g.key.0 == exe_name_lower) {
-        let iconic_tray_im = is_qt_or_electron_tray_app(exe_name_lower)
-            && g.hwnds
-                .first()
-                .is_some_and(|&h| unsafe { IsIconic(HWND(h as *mut _)) }.as_bool());
-        if !iconic_tray_im {
+    if let Some(g) = groups
+        .iter()
+        .find(|g| exe_matches_alias(&g.key.0, exe_name_lower))
+        && let Some(&raw) = g.hwnds.first()
+    {
+        let h = HWND(raw as *mut _);
+        let is_iconic = unsafe { IsIconic(h) }.as_bool();
+        let tray_im = is_qt_or_electron_tray_app(exe_name_lower);
+        if tray_im && is_iconic {
+            if unsafe { IsWindowVisible(h) }.as_bool() && has_valid_normal_placement(h) {
+                restore_minimized_window_safe(h);
+                return true;
+            }
+        } else {
             activate_or_toggle_group(&g.hwnds, false);
             return true;
         }
@@ -1564,6 +1759,7 @@ fn activate_or_safely_launch(
         && activate_running_app_by_exe(
             exe_name_lower,
             own_pid,
+            host_hwnd_raw,
             from_tray_panel,
             (!exe_path.is_empty()).then_some(exe_path),
         )
@@ -1699,6 +1895,7 @@ fn focus_alert(
     surfaces: &mut [MonitorSurface],
     key: &AppKey,
     own_pid: u32,
+    host_hwnd_raw: isize,
 ) {
     let alert_opt = alerts
         .iter()
@@ -1710,16 +1907,21 @@ fn focus_alert(
     if let Some(alert) = alert_opt {
         if let Some(hwnd_raw) = alert.hwnd {
             let hwnd = HWND(hwnd_raw as *mut _);
-            let skip_raw_restore = is_qt_or_electron_tray_app(&alert.key.0)
-                && unsafe { IsIconic(hwnd) }.as_bool();
+            let is_iconic = unsafe { IsIconic(hwnd) }.as_bool();
+            let skip_raw_restore = is_qt_or_electron_tray_app(&alert.key.0) && is_iconic;
             if !skip_raw_restore {
                 force_activate_window(hwnd);
+                return;
+            }
+            if unsafe { IsWindowVisible(hwnd) }.as_bool() && has_valid_normal_placement(hwnd) {
+                restore_minimized_window_safe(hwnd);
                 return;
             }
         }
         if activate_running_app_by_exe(
             &alert.key.0,
             own_pid,
+            host_hwnd_raw,
             true,
             (!alert.exe_path.is_empty()).then_some(alert.exe_path.as_str()),
         ) {
@@ -1742,6 +1944,7 @@ fn reload_config(
     preview: &mut WindowPreviewPopup,
     genie: &mut GenieAnimator,
     spotlight: &mut SpotlightModal,
+    launchpad: &mut LaunchpadOverlay,
     control_center: &mut ControlCenterPopup,
     mac_desktop: &mut MacDesktopIcons,
     widget: &mut DesktopWidget,
@@ -1786,16 +1989,56 @@ fn reload_config(
         }
     }
     let pm = surfaces[0].monitor;
+    let (mb_top, mb_right) = menubar_safe_insets(&new_cfg.menubar);
     preview.set_monitor(pm);
     genie.resize(pm);
     spotlight.invalidate_app_cache();
     spotlight.set_monitor(pm);
+    launchpad.invalidate_app_cache();
+    launchpad.set_monitor(pm);
     control_center.set_monitor(pm);
-    mac_desktop.update_layout(pm, new_cfg.menubar.height, dock_safe_height(&new_cfg));
-    widget.update_layout(pm, &new_cfg.widgets, new_cfg.menubar.height);
+    mac_desktop.update_layout(pm, mb_top, mb_right, dock_safe_height(&new_cfg));
+    widget.update_layout(pm, &new_cfg.widgets, mb_top, mb_right);
     mac_desktop.set_widget_exclusion_rect(widget.screen_rect_phys());
     icons.clear();
     Some((new_cfg, new_eff))
+}
+
+fn show_start_button_context_menu(hwnd: HWND, sx: i32, sy: i32) -> Option<usize> {
+    let menu = unsafe { CreatePopupMenu() }.ok()?;
+    unsafe {
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            START_CTX_LAUNCHPAD,
+            w!("打开苹果启动台 (Launchpad)"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            START_CTX_NATIVE_START,
+            w!("打开 Windows 原生开始菜单"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            START_CTX_WIN_X,
+            w!("打开 Windows 快捷菜单 (Win+X)"),
+        );
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_NONOTIFY | TPM_RETURNCMD,
+            sx,
+            sy - 6,
+            Some(0),
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        (cmd.0 > 0).then_some(cmd.0 as usize)
+    }
 }
 
 fn show_dock_item_context_menu(

@@ -21,6 +21,8 @@ mod icons;
 #[cfg(windows)]
 mod input_sim;
 #[cfg(windows)]
+mod launchpad;
+#[cfg(windows)]
 mod mac_desktop;
 #[cfg(windows)]
 mod menubar;

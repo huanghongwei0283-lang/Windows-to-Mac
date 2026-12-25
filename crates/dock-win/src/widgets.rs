@@ -63,7 +63,8 @@ impl DesktopWidget {
         hinstance: HINSTANCE,
         monitor: MonitorMetrics,
         config: &WidgetConfig,
-        menubar_height: f32,
+        menubar_top_h: f32,
+        menubar_right_w: f32,
     ) -> Result<Self> {
         let class_name = w!("SilkDockWidgetClass");
         let wc = WNDCLASSW {
@@ -79,8 +80,9 @@ impl DesktopWidget {
 
         let w_px = (WIDGET_W * monitor.scale).ceil() as i32;
         let h_px = (WIDGET_H * monitor.scale).ceil() as i32;
-        let default_x = monitor.left + monitor.width - w_px - (28.0 * monitor.scale) as i32;
-        let default_y = monitor.top + ((menubar_height + 24.0) * monitor.scale) as i32;
+        let default_x =
+            monitor.left + monitor.width - w_px - ((menubar_right_w + 24.0) * monitor.scale) as i32;
+        let default_y = monitor.top + ((menubar_top_h + 24.0) * monitor.scale) as i32;
         let x = config
             .x
             .map(|lx| monitor.left + (lx * monitor.scale) as i32)
@@ -164,12 +166,19 @@ impl DesktopWidget {
         })
     }
 
-    pub fn update_layout(&mut self, monitor: MonitorMetrics, config: &WidgetConfig, menubar_height: f32) {
+    pub fn update_layout(
+        &mut self,
+        monitor: MonitorMetrics,
+        config: &WidgetConfig,
+        menubar_top_h: f32,
+        menubar_right_w: f32,
+    ) {
         self.monitor = monitor;
         let w_px = (WIDGET_W * monitor.scale).ceil() as i32;
         let h_px = (WIDGET_H * monitor.scale).ceil() as i32;
-        let default_x = monitor.left + monitor.width - w_px - (28.0 * monitor.scale) as i32;
-        let default_y = monitor.top + ((menubar_height + 24.0) * monitor.scale) as i32;
+        let default_x =
+            monitor.left + monitor.width - w_px - ((menubar_right_w + 24.0) * monitor.scale) as i32;
+        let default_y = monitor.top + ((menubar_top_h + 24.0) * monitor.scale) as i32;
         let x = config
             .x
             .map(|lx| monitor.left + (lx * monitor.scale) as i32)

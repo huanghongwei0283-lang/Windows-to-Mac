@@ -127,6 +127,7 @@ pub struct MacDesktopIcons {
     origin_phys: (i32, i32),
     size_phys: (i32, i32),
     menubar_h: f32,
+    menubar_right_w: f32,
     dock_safe_h: f32,
     visible: bool,
     items: Vec<DesktopItem>,
@@ -146,6 +147,7 @@ impl MacDesktopIcons {
         monitor: MonitorMetrics,
         enabled: bool,
         menubar_h: f32,
+        menubar_right_w: f32,
         dock_safe_h: f32,
     ) -> Result<Self> {
         let class_name = w!("SilkDockMacDesktopClass");
@@ -160,7 +162,7 @@ impl MacDesktopIcons {
             let _ = RegisterClassW(&wc);
         }
 
-        let (ox, oy, ow, oh) = compute_area(monitor, menubar_h, dock_safe_h);
+        let (ox, oy, ow, oh) = compute_area(monitor, menubar_h, menubar_right_w, dock_safe_h);
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -262,6 +264,7 @@ impl MacDesktopIcons {
             origin_phys: (ox, oy),
             size_phys: (ow, oh),
             menubar_h,
+            menubar_right_w,
             dock_safe_h,
             visible: enabled,
             items: Vec::new(),
@@ -298,11 +301,18 @@ impl MacDesktopIcons {
         }
     }
 
-    pub fn update_layout(&mut self, monitor: MonitorMetrics, menubar_h: f32, dock_safe_h: f32) {
+    pub fn update_layout(
+        &mut self,
+        monitor: MonitorMetrics,
+        menubar_h: f32,
+        menubar_right_w: f32,
+        dock_safe_h: f32,
+    ) {
         self.monitor = monitor;
         self.menubar_h = menubar_h;
+        self.menubar_right_w = menubar_right_w;
         self.dock_safe_h = dock_safe_h;
-        let (ox, oy, ow, oh) = compute_area(monitor, menubar_h, dock_safe_h);
+        let (ox, oy, ow, oh) = compute_area(monitor, menubar_h, menubar_right_w, dock_safe_h);
         self.origin_phys = (ox, oy);
         self.size_phys = (ow, oh);
         unsafe {
@@ -1222,13 +1232,19 @@ impl Drop for MacDesktopIcons {
     }
 }
 
-fn compute_area(monitor: MonitorMetrics, menubar_h: f32, dock_safe_h: f32) -> (i32, i32, i32, i32) {
+fn compute_area(
+    monitor: MonitorMetrics,
+    menubar_h: f32,
+    menubar_right_w: f32,
+    dock_safe_h: f32,
+) -> (i32, i32, i32, i32) {
     let top_off = (menubar_h * monitor.scale).ceil() as i32;
+    let right_off = (menubar_right_w * monitor.scale).ceil() as i32;
     let bot_off = (dock_safe_h * monitor.scale).ceil() as i32;
     (
         monitor.left,
         monitor.top + top_off,
-        monitor.width,
+        (monitor.width - right_off).max(200),
         (monitor.height - top_off - bot_off).max(200),
     )
 }

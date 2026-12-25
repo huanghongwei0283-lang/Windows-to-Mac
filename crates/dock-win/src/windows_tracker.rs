@@ -19,21 +19,22 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, HWINEVENTHOOK, IUIAutomation, IUIAutomationInvokePattern, SetWinEventHook,
-    TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_InvokePatternId, UnhookWinEvent,
+    CUIAutomation, HWINEVENTHOOK, IUIAutomation, IUIAutomationElement,
+    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, SetWinEventHook,
+    TreeScope_Descendants, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId, UnhookWinEvent,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, VK_W, VK_Z};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CHILDID_SELF, EnumChildWindows, EnumWindows, FindWindowW, GW_OWNER,
     GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetWindow,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, LWA_ALPHA,
-    OBJID_WINDOW, PostMessageW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_ASYNCWINDOWPOS,
-    SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    OBJID_WINDOW, PostMessageW, SC_RESTORE, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
@@ -295,6 +296,62 @@ pub fn force_activate_window(hwnd: HWND) {
     }
 }
 
+pub fn exe_matches_alias(a: &str, b: &str) -> bool {
+    let al = a.to_ascii_lowercase();
+    let bl = b.to_ascii_lowercase();
+    if al == bl {
+        return true;
+    }
+    let is_wechat = |s: &str| matches!(s, "wechat.exe" | "weixin.exe");
+    let is_qq = |s: &str| matches!(s, "qq.exe" | "qqsclauncher.exe");
+    (is_wechat(&al) && is_wechat(&bl)) || (is_qq(&al) && is_qq(&bl))
+}
+
+/// Safely restores a visible minimized (`IsIconic`) window with valid normal bounds.
+/// Uses async `WM_SYSCOMMAND(SC_RESTORE)` + `ShowWindowAsync(SW_RESTORE)` with zero `AttachThreadInput`.
+pub fn restore_minimized_window_safe(hwnd: HWND) {
+    if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return;
+    }
+    let target_pid = window_pid(hwnd);
+    unsafe {
+        let _ = AllowSetForegroundWindow(target_pid);
+        let _ = PostMessageW(
+            Some(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM(SC_RESTORE as usize),
+            LPARAM(0),
+        );
+        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+        );
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn has_valid_normal_placement(hwnd: HWND) -> bool {
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_err() {
+        return false;
+    }
+    let nw = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+    let nh = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+    nw >= 240
+        && nh >= 180
+        && wp.rcNormalPosition.left > -10000
+        && wp.rcNormalPosition.top > -10000
+}
+
 fn collect_pids_by_exe(exe_name_lower: &str) -> HashSet<u32> {
     let mut pids = HashSet::new();
     let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
@@ -310,7 +367,7 @@ fn collect_pids_by_exe(exe_name_lower: &str) -> HashSet<u32> {
     }
     loop {
         let name = from_wide_slice(&entry.szExeFile).to_ascii_lowercase();
-        if name == exe_name_lower {
+        if exe_matches_alias(&name, exe_name_lower) {
             pids.insert(entry.th32ProcessID);
         }
         if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
@@ -327,7 +384,7 @@ pub fn is_process_running_by_exe(exe_name_lower: &str) -> bool {
 pub fn is_multi_instance_risk_im(exe_name_lower: &str) -> bool {
     matches!(
         exe_name_lower,
-        "wechat.exe" | "weixin.exe" | "wxwork.exe" | "qq.exe" | "tim.exe"
+        "wechat.exe" | "weixin.exe" | "wxwork.exe" | "qq.exe" | "qqsclauncher.exe" | "tim.exe"
     )
 }
 
@@ -339,6 +396,7 @@ pub fn is_qt_or_electron_tray_app(exe_name_lower: &str) -> bool {
         "weixin.exe"
             | "wechat.exe"
             | "qq.exe"
+            | "qqsclauncher.exe"
             | "tim.exe"
             | "wxwork.exe"
             | "dingtalk.exe"
@@ -355,18 +413,22 @@ struct WindowCandidateCtx {
     own_pid: u32,
     allow_hidden_restore: bool,
     visible_best: Option<(HWND, i32)>,
+    minimized_best: Option<(HWND, i32)>,
     safe_restore_best: Option<(HWND, i32)>,
+    classic_hidden_im_best: Option<(HWND, i32)>,
 }
 
 /// Restores a running app cleanly without ever freezing Qt/Electron tray apps or popping open
 /// the Windows 11 system tray overflow flyout on normal Dock app clicks:
 /// 1. Priority 1: healthy on-screen visible window -> async foreground activate.
-/// 2. Priority 2: safe non-Qt / non-Electron hidden/minimized window -> async restore + redraw.
-/// 3. Priority 3: tray-hidden icon invoke ONLY when `allow_tray_invoke` is true (e.g. Control
-///    Center background panel / alert) or for multi-instance-risk IM apps (`WeChat`/`QQ`/etc.).
+/// 2. Priority 1.5: visible minimized (`IsIconic`) window with valid normal bounds -> safe async restore.
+/// 3. Priority 2: safe non-Qt / non-Electron hidden window -> async restore + redraw.
+/// 4. Priority 3: tray-hidden Win11 XAML Island UIA invoke (+ classic IM / hotkey fallbacks) when
+///    `allow_tray_invoke` is true or for multi-instance-risk IM apps (`WeChat`/`QQ`/etc.).
 pub fn activate_running_app_by_exe(
     exe_name_lower: &str,
     own_pid: u32,
+    host_hwnd_raw: isize,
     allow_tray_invoke: bool,
     fallback_exe_path: Option<&str>,
 ) -> bool {
@@ -379,7 +441,9 @@ pub fn activate_running_app_by_exe(
         own_pid,
         allow_hidden_restore: !is_qt_or_electron_tray_app(exe_name_lower),
         visible_best: None,
+        minimized_best: None,
         safe_restore_best: None,
+        classic_hidden_im_best: None,
     };
     unsafe {
         let _ = EnumWindows(
@@ -390,6 +454,11 @@ pub fn activate_running_app_by_exe(
 
     if let Some((hwnd, _)) = ctx.visible_best {
         force_activate_window(hwnd);
+        return true;
+    }
+
+    if let Some((hwnd, _)) = ctx.minimized_best {
+        restore_minimized_window_safe(hwnd);
         return true;
     }
 
@@ -410,7 +479,12 @@ pub fn activate_running_app_by_exe(
         let fallback_for_non_im = (!is_multi_instance_risk_im(exe_name_lower))
             .then(|| fallback_exe_path.unwrap_or("").to_string())
             .filter(|s| !s.is_empty());
-        spawn_uia_tray_invoke(exe_name_lower.to_string(), fallback_for_non_im);
+        spawn_uia_tray_invoke(
+            exe_name_lower.to_string(),
+            own_pid,
+            host_hwnd_raw,
+            fallback_for_non_im,
+        );
         return true;
     }
 
@@ -470,6 +544,7 @@ unsafe extern "system" fn enum_app_candidate_proc(hwnd: HWND, lparam: LPARAM) ->
     let has_rect = unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok();
 
     let is_qt_or_electron = cls.starts_with("Qt") || cls == "Chrome_WidgetWin_1";
+    let is_classic_im = matches!(cls.as_str(), "WeChatMainWndForPC" | "TXGuiFoundation");
     let known_main_class = matches!(
         cls.as_str(),
         "WeChatMainWndForPC"
@@ -519,34 +594,84 @@ unsafe extern "system" fn enum_app_candidate_proc(hwnd: HWND, lparam: LPARAM) ->
         return BOOL(1);
     }
 
-    // Priority 2: Safe restore ONLY for non-Qt / non-Electron native Win32 windows with valid normal bounds.
-    if ctx.allow_hidden_restore && !is_qt_or_electron {
-        let mut wp = WINDOWPLACEMENT {
-            length: size_of::<WINDOWPLACEMENT>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
-            let nw = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
-            let nh = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
-            if nw >= 240
-                && nh >= 180
-                && wp.rcNormalPosition.left > -10000
-                && wp.rcNormalPosition.top > -10000
-                && score > 0
-                && ctx.safe_restore_best.is_none_or(|(_, best)| score > best)
-            {
-                ctx.safe_restore_best = Some((hwnd, score));
-            }
-        }
+    // Priority 1.5: Visible minimized window with valid normal bounds (safe for Qt/Electron too).
+    if visible
+        && iconic
+        && score > 0
+        && has_valid_normal_placement(hwnd)
+        && ctx.minimized_best.is_none_or(|(_, best)| score > best)
+    {
+        ctx.minimized_best = Some((hwnd, score));
+        return BOOL(1);
+    }
+
+    // Priority 2: Classic non-Qt/non-Electron hidden IM main windows (for Tier 2A fallback).
+    if is_classic_im
+        && !is_qt_or_electron
+        && has_valid_normal_placement(hwnd)
+        && ctx
+            .classic_hidden_im_best
+            .is_none_or(|(_, best)| score > best)
+    {
+        ctx.classic_hidden_im_best = Some((hwnd, score));
+    }
+
+    // Priority 2b: Safe restore ONLY for non-Qt / non-Electron native Win32 windows with valid normal bounds.
+    if ctx.allow_hidden_restore
+        && !is_qt_or_electron
+        && score > 0
+        && has_valid_normal_placement(hwnd)
+        && ctx.safe_restore_best.is_none_or(|(_, best)| score > best)
+    {
+        ctx.safe_restore_best = Some((hwnd, score));
     }
 
     BOOL(1)
 }
 
+fn find_window_candidates_for_pids(pids: &HashSet<u32>, own_pid: u32) -> (Option<HWND>, Option<HWND>) {
+    let mut ctx = WindowCandidateCtx {
+        pids: pids.clone(),
+        own_pid,
+        allow_hidden_restore: false,
+        visible_best: None,
+        minimized_best: None,
+        safe_restore_best: None,
+        classic_hidden_im_best: None,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_app_candidate_proc),
+            LPARAM((&mut ctx as *mut WindowCandidateCtx) as isize),
+        );
+    }
+    (
+        ctx.visible_best.map(|(h, _)| h),
+        ctx.classic_hidden_im_best.map(|(h, _)| h),
+    )
+}
+
+fn find_visible_onscreen_window_for_pids(pids: &HashSet<u32>, own_pid: u32) -> Option<HWND> {
+    find_window_candidates_for_pids(pids, own_pid).0
+}
+
+fn poll_visible_window(pids: &HashSet<u32>, own_pid: u32, max_ms: u64) -> Option<HWND> {
+    let step = 40u64;
+    let mut elapsed = 0u64;
+    while elapsed < max_ms {
+        std::thread::sleep(Duration::from_millis(step));
+        elapsed += step;
+        if let Some(hwnd) = find_visible_onscreen_window_for_pids(pids, own_pid) {
+            return Some(hwnd);
+        }
+    }
+    None
+}
+
 fn tray_keywords_for_exe(exe_name_lower: &str) -> Vec<String> {
     match exe_name_lower {
         "weixin.exe" | "wechat.exe" => vec!["微信".into(), "wechat".into(), "weixin".into()],
-        "qq.exe" => vec!["qq".into()],
+        "qq.exe" | "qqsclauncher.exe" => vec!["qq".into()],
         "tim.exe" => vec!["tim".into()],
         "wxwork.exe" => vec!["企业微信".into(), "wxwork".into()],
         "dingtalk.exe" => vec!["钉钉".into(), "dingtalk".into()],
@@ -573,7 +698,7 @@ fn button_name_matches(name_lower: &str, exe_name_lower: &str, keywords: &[Strin
     if name_lower.is_empty() {
         return false;
     }
-    if exe_name_lower == "qq.exe"
+    if matches!(exe_name_lower, "qq.exe" | "qqsclauncher.exe")
         && (name_lower.contains("qq音乐")
             || name_lower.contains("qqmusic")
             || name_lower.contains("qq浏览器")
@@ -585,48 +710,116 @@ fn button_name_matches(name_lower: &str, exe_name_lower: &str, keywords: &[Strin
     keywords.iter().any(|kw| !kw.is_empty() && name_lower.contains(kw))
 }
 
-fn try_invoke_matching_button(
-    uia: &IUIAutomation,
-    root_hwnd: HWND,
-    exe_name_lower: &str,
-    keywords: &[String],
-) -> bool {
-    if root_hwnd.is_invalid() {
-        return false;
+unsafe extern "system" fn collect_tray_bridge_children_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let out = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+    let cls = window_class_name(hwnd);
+    if matches!(
+        cls.as_str(),
+        "Windows.UI.Composition.DesktopWindowContentBridge" | "ToolbarWindow32" | "TrayNotifyWnd"
+    ) && !out.contains(&hwnd)
+    {
+        out.push(hwnd);
     }
-    let Ok(root) = (unsafe { uia.ElementFromHandle(root_hwnd) }) else {
-        return false;
-    };
-    let Ok(cond) = (unsafe { uia.CreateTrueCondition() }) else {
-        return false;
-    };
-    let Ok(arr) = (unsafe { root.FindAll(TreeScope_Descendants, &cond) }) else {
-        return false;
-    };
-    let len = unsafe { arr.Length() }.unwrap_or(0);
-    for i in 0..len {
-        let Ok(elem) = (unsafe { arr.GetElement(i) }) else {
-            continue;
-        };
-        let Ok(ctype) = (unsafe { elem.CurrentControlType() }) else {
-            continue;
-        };
-        if ctype != UIA_ButtonControlTypeId {
-            continue;
-        }
-        let name = unsafe { elem.CurrentName() }
-            .map(|b| String::from_utf16_lossy(&b).to_lowercase())
-            .unwrap_or_default();
-        if button_name_matches(&name, exe_name_lower, keywords)
-            && let Ok(invoke) = unsafe {
-                elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-            }
-            && unsafe { invoke.Invoke() }.is_ok()
-        {
-            return true;
-        }
+    BOOL(1)
+}
+
+/// Collects Win11 XAML Island content bridges (`DesktopWindowContentBridge`) and classic Win10
+/// notification-area child HWNDs inside `outer`, followed by `outer` itself (deduplicated).
+fn collect_uia_tray_roots(outer: HWND) -> Vec<HWND> {
+    let mut roots: Vec<HWND> = Vec::new();
+    if outer.is_invalid() {
+        return roots;
+    }
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(outer),
+            Some(collect_tray_bridge_children_proc),
+            LPARAM((&mut roots as *mut Vec<HWND>) as isize),
+        );
+    }
+    if !roots.contains(&outer) {
+        roots.push(outer);
+    }
+    roots
+}
+
+fn invoke_uia_element(elem: &IUIAutomationElement) -> bool {
+    if let Ok(invoke) =
+        unsafe { elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
+        && unsafe { invoke.Invoke() }.is_ok()
+    {
+        return true;
+    }
+    if let Ok(legacy) = unsafe {
+        elem.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+            UIA_LegacyIAccessiblePatternId,
+        )
+    } && unsafe { legacy.DoDefaultAction() }.is_ok()
+    {
+        return true;
     }
     false
+}
+
+fn find_matching_tray_element(
+    uia: &IUIAutomation,
+    roots: &[HWND],
+    exe_name_lower: &str,
+    keywords: &[String],
+    exclude_taskbar_app_buttons: bool,
+) -> Option<IUIAutomationElement> {
+    let Ok(cond) = (unsafe { uia.CreateTrueCondition() }) else {
+        return None;
+    };
+    for &root_hwnd in roots {
+        if root_hwnd.is_invalid() {
+            continue;
+        }
+        let Ok(root) = (unsafe { uia.ElementFromHandle(root_hwnd) }) else {
+            continue;
+        };
+        let Ok(arr) = (unsafe { root.FindAll(TreeScope_Descendants, &cond) }) else {
+            continue;
+        };
+        let len = unsafe { arr.Length() }.unwrap_or(0);
+        for i in 0..len {
+            let Ok(elem) = (unsafe { arr.GetElement(i) }) else {
+                continue;
+            };
+            if exclude_taskbar_app_buttons {
+                let auto_id = unsafe { elem.CurrentAutomationId() }
+                    .map(|b| String::from_utf16_lossy(&b))
+                    .unwrap_or_default();
+                if auto_id.starts_with("Appid:")
+                    || matches!(
+                        auto_id.as_str(),
+                        "StartButton" | "WidgetsButton" | "SearchButton" | "TaskViewButton"
+                    )
+                {
+                    continue;
+                }
+                let cls_name = unsafe { elem.CurrentClassName() }
+                    .map(|b| String::from_utf16_lossy(&b))
+                    .unwrap_or_default();
+                if cls_name.contains("TaskListButton") || cls_name.contains("TaskbarFrame") {
+                    continue;
+                }
+            }
+
+            let name = unsafe { elem.CurrentName() }
+                .map(|b| String::from_utf16_lossy(&b).to_lowercase())
+                .unwrap_or_default();
+            let help_text = unsafe { elem.CurrentHelpText() }
+                .map(|b| String::from_utf16_lossy(&b).to_lowercase())
+                .unwrap_or_default();
+            if button_name_matches(&name, exe_name_lower, keywords)
+                || button_name_matches(&help_text, exe_name_lower, keywords)
+            {
+                return Some(elem);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -646,7 +839,8 @@ impl SilentOverflowCloakGuard {
             if cloaked != orig {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cloaked);
             }
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+            // alpha=1 stays invisible while letting Win11 hydrate the XAML Island tree.
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA);
         }
         self.hwnd = Some(hwnd);
         self.orig_exstyle = Some(orig);
@@ -672,51 +866,39 @@ impl Drop for SilentOverflowCloakGuard {
     }
 }
 
-/// Strictly matches ONLY the genuine Windows 11 notification overflow chevron button.
-/// Never matches generic `SystemTrayIcon` buttons (which match every icon on Windows 11).
+/// Strictly matches ONLY the genuine Windows 11 notification overflow chevron button across
+/// `DesktopWindowContentBridge` / `TrayNotifyWnd` roots.
 fn try_invoke_overflow_chevron_uia(uia: &IUIAutomation, tray_hwnd: HWND) -> bool {
-    if tray_hwnd.is_invalid() {
-        return false;
-    }
-    let Ok(root) = (unsafe { uia.ElementFromHandle(tray_hwnd) }) else {
-        return false;
-    };
     let Ok(cond) = (unsafe { uia.CreateTrueCondition() }) else {
         return false;
     };
-    let Ok(arr) = (unsafe { root.FindAll(TreeScope_Descendants, &cond) }) else {
-        return false;
-    };
-    let len = unsafe { arr.Length() }.unwrap_or(0);
-    for i in 0..len {
-        let Ok(elem) = (unsafe { arr.GetElement(i) }) else {
+    for root_hwnd in collect_uia_tray_roots(tray_hwnd) {
+        let Ok(root) = (unsafe { uia.ElementFromHandle(root_hwnd) }) else {
             continue;
         };
-        let Ok(ctype) = (unsafe { elem.CurrentControlType() }) else {
+        let Ok(arr) = (unsafe { root.FindAll(TreeScope_Descendants, &cond) }) else {
             continue;
         };
-        if ctype != UIA_ButtonControlTypeId {
-            continue;
-        }
-        let auto_id = unsafe { elem.CurrentAutomationId() }
-            .map(|b| String::from_utf16_lossy(&b))
-            .unwrap_or_default();
-        let name = unsafe { elem.CurrentName() }
-            .map(|b| String::from_utf16_lossy(&b).to_lowercase())
-            .unwrap_or_default();
-        let is_chevron = auto_id.contains("Chevron")
-            || auto_id.contains("Overflow")
-            || name.contains("显示隐藏")
-            || name.contains("隐藏的图标")
-            || name.contains("show hidden")
-            || name.contains("hidden icons");
-        if is_chevron
-            && let Ok(invoke) = unsafe {
-                elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+        let len = unsafe { arr.Length() }.unwrap_or(0);
+        for i in 0..len {
+            let Ok(elem) = (unsafe { arr.GetElement(i) }) else {
+                continue;
+            };
+            let auto_id = unsafe { elem.CurrentAutomationId() }
+                .map(|b| String::from_utf16_lossy(&b))
+                .unwrap_or_default();
+            let name = unsafe { elem.CurrentName() }
+                .map(|b| String::from_utf16_lossy(&b).to_lowercase())
+                .unwrap_or_default();
+            let is_chevron = auto_id.contains("Chevron")
+                || auto_id.contains("Overflow")
+                || name.contains("显示隐藏")
+                || name.contains("隐藏的图标")
+                || name.contains("show hidden")
+                || name.contains("hidden icons");
+            if is_chevron && invoke_uia_element(&elem) {
+                return true;
             }
-            && unsafe { invoke.Invoke() }.is_ok()
-        {
-            return true;
         }
     }
     false
@@ -736,10 +918,31 @@ fn find_overflow_window() -> Option<HWND> {
     None
 }
 
-/// Invokes a tray-hidden app's real Windows 11 notification-area icon on a background thread
-/// while keeping both `Shell_TrayWnd` and any overflow flyout invisible (`alpha=0`) and hidden
-/// on exit, so the bottom-right tray popup never appears unexpectedly.
-pub fn spawn_uia_tray_invoke(exe_name_lower: String, fallback_launch_path: Option<String>) {
+fn invoke_and_verify_tray_element(
+    elem: &IUIAutomationElement,
+    pids: &HashSet<u32>,
+    own_pid: u32,
+) -> Option<HWND> {
+    if !invoke_uia_element(elem) {
+        return None;
+    }
+    if let Some(hwnd) = poll_visible_window(pids, own_pid, 200) {
+        return Some(hwnd);
+    }
+    // Second invoke for tray apps expecting double-click semantics.
+    let _ = invoke_uia_element(elem);
+    poll_visible_window(pids, own_pid, 160)
+}
+
+/// Restores a tray-hidden app (WeChat / QQ / Steam / etc.) via Windows 11's XAML Island
+/// `DesktopWindowContentBridge` UIA tree while keeping `Shell_TrayWnd` and any overflow flyout
+/// visually invisible (`alpha=1`). Falls back through classic IM restore and safe IM global hotkeys.
+pub fn spawn_uia_tray_invoke(
+    exe_name_lower: String,
+    own_pid: u32,
+    host_hwnd_raw: isize,
+    fallback_launch_path: Option<String>,
+) {
     if TRAY_WORKER_BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -750,57 +953,131 @@ pub fn spawn_uia_tray_invoke(exe_name_lower: String, fallback_launch_path: Optio
         let revealed = crate::taskbar::reveal_tray_invisibly_for_uia();
         let _tray_guard = SilentTrayRevealGuard(revealed);
 
-        std::thread::sleep(Duration::from_millis(35));
-        let Some(uia): Option<IUIAutomation> =
-            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()
-        else {
-            if let Some(path) = fallback_launch_path {
-                launch_app(&path, None);
-            }
-            return;
-        };
-
+        std::thread::sleep(Duration::from_millis(65));
+        let pids = collect_pids_by_exe(&exe_name_lower);
         let keywords = tray_keywords_for_exe(&exe_name_lower);
         let tray_hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap_or_default();
 
-        // Step A: Try visible system tray buttons first.
-        if try_invoke_matching_button(&uia, tray_hwnd, &exe_name_lower, &keywords) {
-            std::thread::sleep(Duration::from_millis(80));
-            return;
-        }
+        let uia_opt: Option<IUIAutomation> =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok();
 
-        // Step B: Probe existing overflow HWND directly without opening it visually.
-        if let Some(overflow) = find_overflow_window()
-            && try_invoke_matching_button(&uia, overflow, &exe_name_lower, &keywords)
-        {
-            std::thread::sleep(Duration::from_millis(80));
-            return;
-        }
-
-        // Step C: Silently open the genuine overflow chevron while cloaking the overflow window
-        // at alpha=0, invoke the matching button if present, then guarantee it is hidden on exit.
-        let mut invoked = false;
-        {
-            let mut overflow_guard = SilentOverflowCloakGuard::default();
-            if let Some(existing) = find_overflow_window() {
-                overflow_guard.cloak_if_needed(existing);
+        if let Some(ref uia) = uia_opt {
+            // Tier 1A: Visible system tray inside Shell_TrayWnd's DesktopWindowContentBridge.
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                let tray_roots = collect_uia_tray_roots(tray_hwnd);
+                if let Some(elem) =
+                    find_matching_tray_element(uia, &tray_roots, &exe_name_lower, &keywords, true)
+                {
+                    if let Some(hwnd) = invoke_and_verify_tray_element(&elem, &pids, own_pid) {
+                        force_activate_window(hwnd);
+                    }
+                    return;
+                }
             }
-            if try_invoke_overflow_chevron_uia(&uia, tray_hwnd) {
-                for delay_ms in [90u64, 140u64] {
+
+            // Tier 1B: Existing overflow XAML Island hydrated silently (Seelen-UI trick).
+            if let Some(overflow) = find_overflow_window() {
+                let mut overflow_guard = SilentOverflowCloakGuard::default();
+                overflow_guard.cloak_if_needed(overflow);
+                unsafe {
+                    let _ = ShowWindowAsync(overflow, SW_SHOW);
+                }
+                for delay_ms in [70u64, 90u64] {
                     std::thread::sleep(Duration::from_millis(delay_ms));
-                    if let Some(overflow) = find_overflow_window() {
-                        overflow_guard.cloak_if_needed(overflow);
-                        if try_invoke_matching_button(&uia, overflow, &exe_name_lower, &keywords) {
-                            std::thread::sleep(Duration::from_millis(80));
-                            invoked = true;
-                            break;
+                    let ov_roots = collect_uia_tray_roots(overflow);
+                    if let Some(elem) = find_matching_tray_element(
+                        uia,
+                        &ov_roots,
+                        &exe_name_lower,
+                        &keywords,
+                        false,
+                    ) {
+                        let shown = invoke_and_verify_tray_element(&elem, &pids, own_pid);
+                        drop(overflow_guard);
+                        if let Some(hwnd) = shown {
+                            force_activate_window(hwnd);
+                        }
+                        return;
+                    }
+                }
+            } else {
+                // Tier 1C: Overflow window does not exist yet — invoke the strict chevron under cloak.
+                let mut overflow_guard = SilentOverflowCloakGuard::default();
+                if try_invoke_overflow_chevron_uia(uia, tray_hwnd) {
+                    for delay_ms in [90u64, 140u64] {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                        if let Some(overflow) = find_overflow_window() {
+                            overflow_guard.cloak_if_needed(overflow);
+                            let ov_roots = collect_uia_tray_roots(overflow);
+                            if let Some(elem) = find_matching_tray_element(
+                                uia,
+                                &ov_roots,
+                                &exe_name_lower,
+                                &keywords,
+                                false,
+                            ) {
+                                let shown = invoke_and_verify_tray_element(&elem, &pids, own_pid);
+                                drop(overflow_guard);
+                                if let Some(hwnd) = shown {
+                                    force_activate_window(hwnd);
+                                }
+                                return;
+                            }
                         }
                     }
                 }
             }
         }
 
-        if !invoked
+        // Check if any visible window appeared before running fallbacks.
+        if let Some(hwnd) = find_visible_onscreen_window_for_pids(&pids, own_pid) {
+            force_activate_window(hwnd);
+            return;
+        }
+
+        // Tier 2A: Classic non-Qt / non-hollow hidden IM window (WeChatMainWndForPC / TXGuiFoundation).
+        let (_, classic_im) = find_window_candidates_for_pids(&pids, own_pid);
+        if let Some(hwnd) = classic_im {
+            unsafe {
+                let _ = ShowWindowAsync(hwnd, SW_SHOW);
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_SYSCOMMAND,
+                    WPARAM(SC_RESTORE as usize),
+                    LPARAM(0),
+                );
+            }
+            force_activate_window(hwnd);
+            if poll_visible_window(&pids, own_pid, 160).is_some() {
+                return;
+            }
+        }
+
+        // Tier 2B: Safe global hotkey fallback for WeChat (`Ctrl+Alt+W`) / QQ (`Ctrl+Alt+Z`).
+        let hotkey_vk = match exe_name_lower.as_str() {
+            "wechat.exe" | "weixin.exe" => Some(VK_W),
+            "qq.exe" | "qqsclauncher.exe" => Some(VK_Z),
+            _ => None,
+        };
+        if let Some(vk) = hotkey_vk {
+            if host_hwnd_raw != 0 {
+                unsafe {
+                    let _ = SetForegroundWindow(HWND(host_hwnd_raw as *mut _));
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            input_sim::send_ctrl_alt_key(vk);
+            if let Some(hwnd) = poll_visible_window(&pids, own_pid, 220) {
+                force_activate_window(hwnd);
+            }
+            return;
+        }
+
+        // Tier 2C: Non-IM apps only may fall back to launching the executable.
+        if !is_multi_instance_risk_im(&exe_name_lower)
             && let Some(path) = fallback_launch_path
         {
             launch_app(&path, None);
@@ -821,7 +1098,7 @@ pub fn spawn_open_system_tray_overflow() {
         let revealed = crate::taskbar::reveal_tray_invisibly_for_uia();
         let _tray_guard = SilentTrayRevealGuard(revealed);
 
-        std::thread::sleep(Duration::from_millis(35));
+        std::thread::sleep(Duration::from_millis(55));
         let tray_hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap_or_default();
         let opened_via_uia = unsafe {
             CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)

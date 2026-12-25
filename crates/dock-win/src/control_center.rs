@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
-use dock_core::{AppKey, DockPalette, RectF, ResolvedTheme, Spring, SpringParams};
+use dock_core::{
+    AppKey, DockPalette, MenuBarConfig, MenuBarPosition, RectF, ResolvedTheme, Spring, SpringParams,
+};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
@@ -196,15 +198,15 @@ impl ControlCenterPopup {
         }
     }
 
-    pub fn toggle(&mut self, monitor: MonitorMetrics, menubar_height: f32, now: Instant) {
+    pub fn toggle(&mut self, monitor: MonitorMetrics, menubar: &MenuBarConfig, now: Instant) {
         if self.open {
             self.close();
         } else {
-            self.open(monitor, menubar_height, now);
+            self.open(monitor, menubar, now);
         }
     }
 
-    pub fn open(&mut self, monitor: MonitorMetrics, menubar_height: f32, now: Instant) {
+    pub fn open(&mut self, monitor: MonitorMetrics, menubar: &MenuBarConfig, now: Instant) {
         self.set_monitor(monitor);
         self.open = true;
         self.window_shown = true;
@@ -216,8 +218,21 @@ impl ControlCenterPopup {
 
         let w_px = (PANEL_W * monitor.scale).ceil() as i32;
         let h_px = (MAX_PANEL_H * monitor.scale).ceil() as i32;
-        let x = monitor.left + monitor.width - w_px - (10.0 * monitor.scale) as i32;
-        let y = monitor.top + ((menubar_height + 6.0) * monitor.scale) as i32;
+        let (x, y) = match menubar.position {
+            MenuBarPosition::Right => {
+                let rx = monitor.left
+                    + monitor.width
+                    - w_px
+                    - ((menubar.side_width + 18.0) * monitor.scale) as i32;
+                let ry = (monitor.top + (monitor.height - h_px) / 2)
+                    .max(monitor.top + (16.0 * monitor.scale) as i32);
+                (rx, ry)
+            }
+            MenuBarPosition::Top => (
+                monitor.left + monitor.width - w_px - (10.0 * monitor.scale) as i32,
+                monitor.top + ((menubar.height + 6.0) * monitor.scale) as i32,
+            ),
+        };
         self.pos_phys = (x, y);
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w_px, h_px, SWP_SHOWWINDOW);
